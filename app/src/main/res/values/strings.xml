@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">Humera</string>
+    <string name="accessibility_service_label">Humera Automation Engine</string>
+    <string name="accessibility_service_description">Allows Humera to perform voice-commanded taps, scrolling, navigation, and screen hierarchy inspection when you explicitly activate automation. Never reads password fields or secure banking screens.</string>
+    <string name="notification_listener_label">Humera Notification Reader</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_conversations">Chat</string>
+    <string name="nav_automation">Tasks</string>
+    <string name="nav_device">Control</string>
+    <string name="nav_settings">Settings</string>
+    <string name="status_online">ONLINE</string>
+    <string name="status_offline">OFFLINE</string>
+    <string name="status_listening">LISTENING</string>
+    <string name="status_thinking">PROCESSING</string>
+    <string name="status_executing">EXECUTING</string>
+    <string name="status_speaking">SPEAKING</string>
+    <string name="status_idle">STANDBY</string>
+    <string name="status_paused">PAUSED</string>
+    <string name="status_error">ATTENTION</string>
+    <string name="cd_humera_core">Humera holographic AI core, tap to talk or interrupt</string>
+    <string name="cd_microphone">Start or stop voice input</string>
+    <string name="cd_stop_action">Stop speech or cancel active tasks</string>
+    <string name="cd_screen_vision">Analyze current screen with Gemini Vision</string>
+    <string name="cd_camera_vision">Open Camera AI visual assistant</string>
+    <string name="cd_task_manager">Open multi-command task orchestrator</string>
+    <string name="cd_settings">Open Settings</string>
+    <string name="cd_profile">Open Memory and Profile</string>
+</resources>

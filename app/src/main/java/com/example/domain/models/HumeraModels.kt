@@ -1,0 +1,164 @@
+package com.example.domain.models
+
+import android.graphics.drawable.Drawable
+
+enum class AssistantState {
+    IDLE,
+    LISTENING,
+    THINKING,
+    EXECUTING,
+    SPEAKING,
+    ERROR,
+    PAUSED
+}
+
+enum class PermissionStatus {
+    GRANTED,
+    NOT_GRANTED,
+    NEEDS_SETUP,
+    RESTRICTED
+}
+
+data class PermissionStatusItem(
+    val id: String,
+    val title: String,
+    val description: String,
+    val status: PermissionStatus,
+    val actionLabel: String
+)
+
+enum class ActionRisk {
+    LOW,
+    MEDIUM,
+    HIGH
+}
+
+enum class StepExecutionStatus {
+    PENDING,
+    WAITING_CONFIRMATION,
+    RUNNING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+data class PlannedAction(
+    val id: String,
+    val type: String,
+    val target: String,
+    val value: String = "",
+    val label: String = "",
+    val dependsOn: List<String> = emptyList(),
+    val risk: ActionRisk = ActionRisk.LOW,
+    val status: StepExecutionStatus = StepExecutionStatus.PENDING,
+    val resultNote: String = ""
+)
+
+data class TaskPlan(
+    val taskId: String,
+    val intent: String,
+    val summary: String,
+    val actions: List<PlannedAction>
+)
+
+data class TaskExecutionState(
+    val taskId: String = "",
+    val prompt: String = "",
+    val actions: List<PlannedAction> = emptyList(),
+    val isRunning: Boolean = false,
+    val pendingConfirmation: PlannedAction? = null,
+    val summaryMessage: String = ""
+) {
+    val totalCount: Int get() = actions.size
+    val completedCount: Int get() = actions.count { it.status == StepExecutionStatus.COMPLETED }
+    val failedCount: Int get() = actions.count { it.status == StepExecutionStatus.FAILED }
+    val pendingCount: Int get() = actions.count {
+        it.status == StepExecutionStatus.PENDING || it.status == StepExecutionStatus.WAITING_CONFIRMATION
+    }
+    val currentAction: PlannedAction? get() = actions.firstOrNull {
+        it.status == StepExecutionStatus.RUNNING || it.status == StepExecutionStatus.WAITING_CONFIRMATION
+    }
+    val progress: Float
+        get() = if (actions.isEmpty()) 0f else (completedCount + failedCount).toFloat() / actions.size.toFloat()
+}
+
+data class ScreenAnalysisResult(
+    val appName: String,
+    val summary: String,
+    val visibleElements: List<String>,
+    val suggestedAction: String,
+    val redactedSensitiveFields: Boolean = false,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class DeviceTelemetry(
+    val batteryLevel: Int = 0,
+    val isCharging: Boolean = false,
+    val networkStatus: String = "Checking",
+    val isOnline: Boolean = true,
+    val availableStorageGb: Double = 0.0,
+    val totalStorageGb: Double = 0.0,
+    val mediaVolumePercent: Int = 50,
+    val isFlashlightOn: Boolean = false,
+    val isDeviceLocked: Boolean = false
+)
+
+data class InstalledAppInfo(
+    val appName: String,
+    val packageName: String,
+    val icon: Drawable? = null,
+    val isFavorite: Boolean = false,
+    val voiceAlias: String = ""
+)
+
+data class ActiveNotificationItem(
+    val id: String,
+    val packageName: String,
+    val appName: String,
+    val title: String,
+    val text: String,
+    val postTime: Long
+)
+
+data class HumeraSettings(
+    // AI Settings
+    val selectedModel: String = "gemini-4-hydrogen",
+    val creativity: Float = 0.7f,
+    val responseLength: String = "Balanced", // Concise, Balanced, Detailed
+    val memoryEnabled: Boolean = true,
+
+    // Voice Settings
+    val wakePhrase: String = "Hey Humera",
+    val wakeSensitivity: Float = 0.7f,
+    val assistantLanguage: String = "Auto", // Auto, English, Hindi, Bengali
+    val speakingSpeed: Float = 1.05f,
+    val speakingVolume: Float = 0.9f,
+    val voiceActivationEnabled: Boolean = false,
+    val noiseSuppressionEnabled: Boolean = true,
+    val interruptModeEnabled: Boolean = true,
+
+    // Floating Logo Settings
+    val floatingBubbleEnabled: Boolean = false,
+    val bubbleSizeDp: Float = 64f,
+    val bubbleAlpha: Float = 0.92f,
+    val animationSpeed: Float = 1.0f,
+    val edgeSnappingEnabled: Boolean = true,
+    val idleAnimationEnabled: Boolean = true,
+    val bubblePosX: Int = 24,
+    val bubblePosY: Int = 360,
+
+    // Automation Settings
+    val maxConcurrentApiRequests: Int = 3,
+    val maxTaskCount: Int = 10,
+    val actionTimeoutSeconds: Int = 15,
+    val retryCount: Int = 1,
+    val confirmSensitiveActions: Boolean = true,
+
+    // Privacy Settings
+    val localOnlyMode: Boolean = false,
+    val screenSharingEnabled: Boolean = false,
+    val microphoneAllowed: Boolean = true,
+    val cameraAllowed: Boolean = true,
+    val personalizationEnabled: Boolean = true,
+    val preferredUserName: String = ""
+)

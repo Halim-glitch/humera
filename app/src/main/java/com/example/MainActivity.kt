@@ -1,0 +1,507 @@
+package com.example
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.AccountTree
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.security.configureAppCheck
+import com.example.service.HumeraForegroundService
+import com.example.ui.HumeraViewModel
+import com.example.ui.automation.AutomationScreen
+import com.example.ui.camera.CameraAiScreen
+import com.example.ui.conversation.ConversationScreen
+import com.example.ui.dashboard.DashboardScreen
+import com.example.ui.devicecontrol.DeviceControlScreen
+import com.example.ui.settings.SettingsScreen
+import com.example.ui.theme.AbyssalNavy
+import com.example.ui.theme.AlertCrimson
+import com.example.ui.theme.DeepGlassSurface
+import com.example.ui.theme.GlassBorderCyan
+import com.example.ui.theme.HoloMint
+import com.example.ui.theme.HumeraTheme
+import com.example.ui.theme.MutedSlate
+import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.StarlightWhite
+
+private enum class HumeraTab(
+    val route: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+) {
+    HOME("home", "Home", Icons.Filled.Home, Icons.Outlined.Home),
+    CHAT("chat", "Chat", Icons.Filled.ChatBubble, Icons.Outlined.ChatBubbleOutline),
+    TASKS("tasks", "Tasks", Icons.Filled.AccountTree, Icons.Outlined.AccountTree),
+    CONTROL("control", "Control", Icons.Filled.Devices, Icons.Outlined.Devices),
+    SETTINGS("settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
+}
+
+class MainActivity : ComponentActivity() {
+
+    private var launchVoiceRequested by mutableStateOf(false)
+    private var openSettingsRequested by mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // STEP 1: Mandatory Firebase App Check wiring BEFORE Compose UI or ViewModels
+        configureAppCheck(this, intent)
+
+        enableEdgeToEdge()
+        consumeLaunchExtras(intent)
+
+        setContent {
+            HumeraTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = ObsidianVoid
+                ) {
+                    HumeraRootApp(
+                        launchVoiceSignal = launchVoiceRequested,
+                        openSettingsSignal = openSettingsRequested,
+                        onConsumedSignals = {
+                            launchVoiceRequested = false
+                            openSettingsRequested = false
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        consumeLaunchExtras(intent)
+    }
+
+    private fun consumeLaunchExtras(intent: Intent?) {
+        if (intent?.getBooleanExtra(HumeraForegroundService.EXTRA_LAUNCH_VOICE, false) == true) {
+            launchVoiceRequested = true
+        }
+        if (intent?.getBooleanExtra(HumeraForegroundService.EXTRA_OPEN_SETTINGS, false) == true) {
+            openSettingsRequested = true
+        }
+    }
+}
+
+@Composable
+private fun HumeraRootApp(
+    launchVoiceSignal: Boolean,
+    openSettingsSignal: Boolean,
+    onConsumedSignals: () -> Unit,
+    vm: HumeraViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var currentTab by remember { mutableStateOf(HumeraTab.HOME) }
+
+    val assistantState by vm.assistantState.collectAsStateWithLifecycle()
+    val audioLevel by vm.audioLevel.collectAsStateWithLifecycle()
+    val partialTranscript by vm.partialTranscript.collectAsStateWithLifecycle()
+    val streamingResponse by vm.streamingResponse.collectAsStateWithLifecycle()
+    val statusBanner by vm.statusBanner.collectAsStateWithLifecycle()
+    val errorBanner by vm.errorBanner.collectAsStateWithLifecycle()
+    val telemetry by vm.telemetry.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val messages by vm.messages.collectAsStateWithLifecycle()
+    val memories by vm.memories.collectAsStateWithLifecycle()
+    val automationLogs by vm.automationLogs.collectAsStateWithLifecycle()
+    val taskState by vm.taskExecutionState.collectAsStateWithLifecycle()
+    val installedApps by vm.installedApps.collectAsStateWithLifecycle()
+    val activeNotifications by vm.activeNotifications.collectAsStateWithLifecycle()
+    val permissions by vm.permissionStatuses.collectAsStateWithLifecycle()
+    val isAccessibilityConnected by vm.isAccessibilityConnected.collectAsStateWithLifecycle()
+    val isScreenProjectionActive by vm.isScreenProjectionActive.collectAsStateWithLifecycle()
+    val isForegroundServiceRunning by vm.isForegroundServiceRunning.collectAsStateWithLifecycle()
+    val showCameraOverlay by vm.showCameraOverlay.collectAsStateWithLifecycle()
+    val isVisionAnalyzing by vm.isVisionAnalyzing.collectAsStateWithLifecycle()
+    val latestVisionResult by vm.latestVisionResult.collectAsStateWithLifecycle()
+    val visionError by vm.visionError.collectAsStateWithLifecycle()
+
+    // Runtime permission launchers
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.refreshPermissionsAndTelemetry()
+        if (granted) vm.toggleVoiceListening()
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        vm.refreshPermissionsAndTelemetry()
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        vm.refreshPermissionsAndTelemetry()
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            vm.startScreenCaptureService(result.resultCode, result.data!!)
+        }
+    }
+
+    fun requestScreenProjectionOrAnalyze() {
+        if (isScreenProjectionActive) {
+            vm.triggerScreenAnalysis()
+        } else {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+        }
+    }
+
+    fun triggerMicWithPermissionCheck() {
+        if (vm.permissionTracker.hasMicrophonePermission()) {
+            vm.toggleVoiceListening()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Refresh permissions & telemetry whenever user returns from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshPermissionsAndTelemetry()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(launchVoiceSignal, openSettingsSignal) {
+        if (openSettingsSignal) {
+            currentTab = HumeraTab.SETTINGS
+            onConsumedSignals()
+        } else if (launchVoiceSignal) {
+            currentTab = HumeraTab.HOME
+            triggerMicWithPermissionCheck()
+            onConsumedSignals()
+        }
+    }
+
+    BackHandler(enabled = currentTab != HumeraTab.HOME && !showCameraOverlay) {
+        currentTab = HumeraTab.HOME
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = ObsidianVoid,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                NavigationBar(
+                    containerColor = AbyssalNavy,
+                    tonalElevation = 0.dp,
+                    modifier = Modifier.border(1.dp, GlassBorderCyan.copy(alpha = 0.25f))
+                ) {
+                    HumeraTab.entries.forEach { tab ->
+                        val selected = currentTab == tab
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { currentTab = tab },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                    contentDescription = tab.label
+                                )
+                            },
+                            label = {
+                                Text(tab.label, style = MaterialTheme.typography.labelSmall)
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = NeonCyan,
+                                selectedTextColor = NeonCyan,
+                                unselectedIconColor = MutedSlate,
+                                unselectedTextColor = MutedSlate,
+                                indicatorColor = NeonCyan.copy(alpha = 0.16f)
+                            ),
+                            modifier = Modifier.testTag("nav_tab_${tab.route}")
+                        )
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (currentTab) {
+                    HumeraTab.HOME -> DashboardScreen(
+                        assistantState = assistantState,
+                        audioLevel = audioLevel,
+                        partialTranscript = partialTranscript,
+                        streamingResponse = streamingResponse,
+                        statusBanner = statusBanner,
+                        errorBanner = errorBanner,
+                        telemetry = telemetry,
+                        settings = settings,
+                        hasMicPermission = vm.permissionTracker.hasMicrophonePermission(),
+                        isScreenProjectionActive = isScreenProjectionActive,
+                        recentMessages = messages,
+                        taskState = taskState,
+                        onTapCore = { triggerMicWithPermissionCheck() },
+                        onSubmitText = { vm.submitUserCommand(it, speakReply = true) },
+                        onStopAll = { vm.interruptAllActivity() },
+                        onDismissError = { vm.clearError() },
+                        onScreenVisionClick = { requestScreenProjectionOrAnalyze() },
+                        onCameraVisionClick = { vm.openCameraVision() },
+                        onOpenTasks = { currentTab = HumeraTab.TASKS },
+                        onOpenSettings = { currentTab = HumeraTab.SETTINGS },
+                        onOpenConversations = { currentTab = HumeraTab.CHAT }
+                    )
+
+                    HumeraTab.CHAT -> ConversationScreen(
+                        messages = messages,
+                        streamingResponse = streamingResponse,
+                        assistantState = assistantState,
+                        onSendMessage = { vm.submitUserCommand(it, speakReply = true) },
+                        onVoiceInput = { triggerMicWithPermissionCheck() },
+                        onStopSpeech = { vm.interruptAllActivity("Speech stopped.") },
+                        onClearHistory = { vm.clearAllConversations() }
+                    )
+
+                    HumeraTab.TASKS -> AutomationScreen(
+                        taskState = taskState,
+                        automationLogs = automationLogs,
+                        isAccessibilityConnected = isAccessibilityConnected,
+                        isScreenProjectionActive = isScreenProjectionActive,
+                        onRunMultiCommand = { cmd ->
+                            vm.submitUserCommand(cmd, speakReply = true, forceAutomationPlanner = true)
+                        },
+                        onCancelTasks = { vm.taskOrchestrator.cancelExecution() },
+                        onOpenAccessibilitySettings = { vm.deviceControl.openAccessibilitySettings() },
+                        onRequestScreenVision = { requestScreenProjectionOrAnalyze() },
+                        onClearLogs = { vm.clearAutomationLogs() }
+                    )
+
+                    HumeraTab.CONTROL -> DeviceControlScreen(
+                        telemetry = telemetry,
+                        installedApps = installedApps,
+                        activeNotifications = activeNotifications,
+                        isNotificationListenerEnabled = vm.permissionTracker.isNotificationListenerEnabled(),
+                        onVolumeChange = { vm.deviceControl.setMediaVolumePercent(it) },
+                        onToggleFlashlight = { vm.deviceControl.toggleFlashlight() },
+                        onOpenCamera = { vm.openCameraVision() },
+                        onMediaKey = { vm.deviceControl.controlMediaPlayback(it) },
+                        onOpenWifi = { vm.deviceControl.openWifiSettings() },
+                        onOpenBluetooth = { vm.deviceControl.openBluetoothSettings() },
+                        onOpenDisplay = { vm.deviceControl.openDisplaySettings() },
+                        onOpenSound = { vm.deviceControl.openSoundSettings() },
+                        onOpenLocation = { vm.deviceControl.openLocationSettings() },
+                        onNavigateHome = { vm.accessibilityController.navigateHome() },
+                        onOpenNotificationShade = { vm.accessibilityController.openNotifications() },
+                        onOpenQuickSettings = { vm.accessibilityController.openQuickSettings() },
+                        onOpenNotificationListenerSettings = { vm.deviceControl.openNotificationListenerSettings() },
+                        onLaunchApp = { vm.appManager.launchApp(it) },
+                        onOpenAppSettings = { vm.appManager.openAppSettings(it) },
+                        onToggleFavoriteApp = { vm.toggleFavoriteApp(it) },
+                        onSetAppAlias = { alias, pkg -> vm.setAppVoiceAlias(alias, pkg) }
+                    )
+
+                    HumeraTab.SETTINGS -> SettingsScreen(
+                        settings = settings,
+                        permissions = permissions,
+                        memories = memories,
+                        isForegroundServiceRunning = isForegroundServiceRunning,
+                        onUpdateSettings = { vm.updateSettings(it) },
+                        onToggleFloatingBubble = { vm.setFloatingBubbleEnabled(it) },
+                        onPermissionAction = { permId ->
+                            when (permId) {
+                                "microphone" -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                "camera" -> cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                "notifications" -> {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !vm.permissionTracker.hasNotificationPermission()) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        vm.deviceControl.openNotificationListenerSettings()
+                                    }
+                                }
+                                "accessibility" -> vm.deviceControl.openAccessibilitySettings()
+                                "overlay" -> vm.deviceControl.openOverlayPermissionSettings()
+                                "screen_capture" -> {
+                                    if (isScreenProjectionActive) vm.stopScreenCaptureService()
+                                    else requestScreenProjectionOrAnalyze()
+                                }
+                                "battery" -> vm.deviceControl.openBatteryOptimizationSettings()
+                                "assistant_role" -> vm.deviceControl.openDefaultAssistantSettings()
+                            }
+                        },
+                        onAddMemory = { cat, key, value -> vm.addOrUpdateMemory(cat, key, value) },
+                        onDeleteMemory = { vm.deleteMemory(it) },
+                        onClearConversations = { vm.clearAllConversations() }
+                    )
+                }
+            }
+        }
+
+        // Full-screen CameraX AI Overlay
+        if (showCameraOverlay) {
+            CameraAiScreen(
+                isAnalyzing = isVisionAnalyzing,
+                latestResult = latestVisionResult,
+                errorMessage = visionError,
+                onAnalyzeBitmap = { bmp, question -> vm.analyzeCameraBitmap(bmp, question) },
+                onClose = { vm.closeCameraVision() }
+            )
+        }
+
+        // Sensitive Action Confirmation Gate Dialog
+        taskState.pendingConfirmation?.let { sensitiveStep ->
+            AlertDialog(
+                onDismissRequest = { vm.taskOrchestrator.confirmPendingSensitiveAction(false) },
+                containerColor = DeepGlassSurface,
+                titleContentColor = StarlightWhite,
+                textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                title = { Text("Confirm Sensitive Action") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Humera requests your approval before executing this high-risk action:")
+                        Text(
+                            text = "${sensitiveStep.label} (${sensitiveStep.target})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NeonCyan
+                        )
+                        if (sensitiveStep.value.isNotBlank()) {
+                            Text("Content: \"${sensitiveStep.value}\"", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { vm.taskOrchestrator.confirmPendingSensitiveAction(true) },
+                        colors = ButtonDefaults.buttonColors(containerColor = HoloMint, contentColor = ObsidianVoid),
+                        modifier = Modifier.testTag("confirm_sensitive_approve")
+                    ) {
+                        Text("Approve")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { vm.taskOrchestrator.confirmPendingSensitiveAction(false) },
+                        colors = ButtonDefaults.textButtonColors(contentColor = AlertCrimson),
+                        modifier = Modifier.testTag("confirm_sensitive_deny")
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        // Screen Vision Analysis Result Dialog (when camera overlay is closed)
+        if (!showCameraOverlay && latestVisionResult != null) {
+            val result = latestVisionResult!!
+            AlertDialog(
+                onDismissRequest = { vm.clearLatestVisionResult() },
+                containerColor = DeepGlassSurface,
+                titleContentColor = NeonCyan,
+                textContentColor = StarlightWhite,
+                title = { Text("Screen Vision • ${result.appName}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(result.summary, style = MaterialTheme.typography.bodyLarge)
+                        if (result.visibleElements.isNotEmpty()) {
+                            Text(
+                                text = "Key UI Elements: ${result.visibleElements.joinToString(", ")}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (result.suggestedAction.isNotBlank()) {
+                            Text(
+                                text = "Suggested: ${result.suggestedAction}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = HoloMint
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = { vm.clearLatestVisionResult() }) {
+                        Text("Done")
+                    }
+                },
+                dismissButton = {
+                    if (isScreenProjectionActive) {
+                        TextButton(onClick = {
+                            vm.stopScreenCaptureService()
+                            vm.clearLatestVisionResult()
+                        }) {
+                            Text("Pause Sharing", color = AlertCrimson)
+                        }
+                    }
+                }
+            )
+        }
+    }
+}

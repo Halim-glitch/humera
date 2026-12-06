@@ -1,0 +1,207 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.models.HumeraSettings
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.humeraDataStore: DataStore<Preferences> by preferencesDataStore(name = "humera_preferences")
+
+class HumeraPreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val SELECTED_MODEL = stringPreferencesKey("selected_model")
+        val CREATIVITY = floatPreferencesKey("creativity")
+        val RESPONSE_LENGTH = stringPreferencesKey("response_length")
+        val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
+
+        val WAKE_PHRASE = stringPreferencesKey("wake_phrase")
+        val WAKE_SENSITIVITY = floatPreferencesKey("wake_sensitivity")
+        val ASSISTANT_LANGUAGE = stringPreferencesKey("assistant_language")
+        val SPEAKING_SPEED = floatPreferencesKey("speaking_speed")
+        val SPEAKING_VOLUME = floatPreferencesKey("speaking_volume")
+        val VOICE_ACTIVATION = booleanPreferencesKey("voice_activation")
+        val NOISE_SUPPRESSION = booleanPreferencesKey("noise_suppression")
+        val INTERRUPT_MODE = booleanPreferencesKey("interrupt_mode")
+
+        val FLOATING_BUBBLE = booleanPreferencesKey("floating_bubble")
+        val BUBBLE_SIZE = floatPreferencesKey("bubble_size")
+        val BUBBLE_ALPHA = floatPreferencesKey("bubble_alpha")
+        val ANIMATION_SPEED = floatPreferencesKey("animation_speed")
+        val EDGE_SNAPPING = booleanPreferencesKey("edge_snapping")
+        val IDLE_ANIMATION = booleanPreferencesKey("idle_animation")
+        val BUBBLE_POS_X = intPreferencesKey("bubble_pos_x")
+        val BUBBLE_POS_Y = intPreferencesKey("bubble_pos_y")
+
+        val MAX_CONCURRENT_API = intPreferencesKey("max_concurrent_api")
+        val MAX_TASK_COUNT = intPreferencesKey("max_task_count")
+        val ACTION_TIMEOUT_SEC = intPreferencesKey("action_timeout_sec")
+        val RETRY_COUNT = intPreferencesKey("retry_count")
+        val CONFIRM_SENSITIVE = booleanPreferencesKey("confirm_sensitive")
+
+        val LOCAL_ONLY_MODE = booleanPreferencesKey("local_only_mode")
+        val SCREEN_SHARING = booleanPreferencesKey("screen_sharing")
+        val MIC_ALLOWED = booleanPreferencesKey("mic_allowed")
+        val CAMERA_ALLOWED = booleanPreferencesKey("camera_allowed")
+        val PERSONALIZATION = booleanPreferencesKey("personalization")
+        val PREFERRED_USER_NAME = stringPreferencesKey("preferred_user_name")
+
+        val FAVORITE_PACKAGES = stringSetPreferencesKey("favorite_packages")
+        val APP_ALIASES = stringSetPreferencesKey("app_aliases") // format: "alias=packageName"
+    }
+
+    val settingsFlow: Flow<HumeraSettings> = context.humeraDataStore.data.map { prefs ->
+        HumeraSettings(
+            selectedModel = prefs[Keys.SELECTED_MODEL] ?: "gemini-4-hydrogen",
+            creativity = prefs[Keys.CREATIVITY] ?: 0.7f,
+            responseLength = prefs[Keys.RESPONSE_LENGTH] ?: "Balanced",
+            memoryEnabled = prefs[Keys.MEMORY_ENABLED] ?: true,
+            wakePhrase = prefs[Keys.WAKE_PHRASE] ?: "Hey Humera",
+            wakeSensitivity = prefs[Keys.WAKE_SENSITIVITY] ?: 0.7f,
+            assistantLanguage = prefs[Keys.ASSISTANT_LANGUAGE] ?: "Auto",
+            speakingSpeed = prefs[Keys.SPEAKING_SPEED] ?: 1.05f,
+            speakingVolume = prefs[Keys.SPEAKING_VOLUME] ?: 0.9f,
+            voiceActivationEnabled = prefs[Keys.VOICE_ACTIVATION] ?: false,
+            noiseSuppressionEnabled = prefs[Keys.NOISE_SUPPRESSION] ?: true,
+            interruptModeEnabled = prefs[Keys.INTERRUPT_MODE] ?: true,
+            floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
+            bubbleSizeDp = prefs[Keys.BUBBLE_SIZE] ?: 64f,
+            bubbleAlpha = prefs[Keys.BUBBLE_ALPHA] ?: 0.92f,
+            animationSpeed = prefs[Keys.ANIMATION_SPEED] ?: 1.0f,
+            edgeSnappingEnabled = prefs[Keys.EDGE_SNAPPING] ?: true,
+            idleAnimationEnabled = prefs[Keys.IDLE_ANIMATION] ?: true,
+            bubblePosX = prefs[Keys.BUBBLE_POS_X] ?: 24,
+            bubblePosY = prefs[Keys.BUBBLE_POS_Y] ?: 360,
+            maxConcurrentApiRequests = prefs[Keys.MAX_CONCURRENT_API] ?: 3,
+            maxTaskCount = prefs[Keys.MAX_TASK_COUNT] ?: 10,
+            actionTimeoutSeconds = prefs[Keys.ACTION_TIMEOUT_SEC] ?: 15,
+            retryCount = prefs[Keys.RETRY_COUNT] ?: 1,
+            confirmSensitiveActions = prefs[Keys.CONFIRM_SENSITIVE] ?: true,
+            localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: false,
+            screenSharingEnabled = prefs[Keys.SCREEN_SHARING] ?: false,
+            microphoneAllowed = prefs[Keys.MIC_ALLOWED] ?: true,
+            cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
+            personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
+            preferredUserName = prefs[Keys.PREFERRED_USER_NAME] ?: ""
+        )
+    }
+
+    val favoritePackagesFlow: Flow<Set<String>> = context.humeraDataStore.data.map { prefs ->
+        prefs[Keys.FAVORITE_PACKAGES] ?: emptySet()
+    }
+
+    val appAliasesFlow: Flow<Map<String, String>> = context.humeraDataStore.data.map { prefs ->
+        (prefs[Keys.APP_ALIASES] ?: emptySet()).mapNotNull { entry ->
+            val idx = entry.indexOf('=')
+            if (idx > 0 && idx < entry.lastIndex) {
+                entry.substring(0, idx) to entry.substring(idx + 1)
+            } else null
+        }.toMap()
+    }
+
+    suspend fun updateSettings(transform: (HumeraSettings) -> HumeraSettings) {
+        context.humeraDataStore.edit { prefs ->
+            val current = HumeraSettings(
+                selectedModel = prefs[Keys.SELECTED_MODEL] ?: "gemini-4-hydrogen",
+                creativity = prefs[Keys.CREATIVITY] ?: 0.7f,
+                responseLength = prefs[Keys.RESPONSE_LENGTH] ?: "Balanced",
+                memoryEnabled = prefs[Keys.MEMORY_ENABLED] ?: true,
+                wakePhrase = prefs[Keys.WAKE_PHRASE] ?: "Hey Humera",
+                wakeSensitivity = prefs[Keys.WAKE_SENSITIVITY] ?: 0.7f,
+                assistantLanguage = prefs[Keys.ASSISTANT_LANGUAGE] ?: "Auto",
+                speakingSpeed = prefs[Keys.SPEAKING_SPEED] ?: 1.05f,
+                speakingVolume = prefs[Keys.SPEAKING_VOLUME] ?: 0.9f,
+                voiceActivationEnabled = prefs[Keys.VOICE_ACTIVATION] ?: false,
+                noiseSuppressionEnabled = prefs[Keys.NOISE_SUPPRESSION] ?: true,
+                interruptModeEnabled = prefs[Keys.INTERRUPT_MODE] ?: true,
+                floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
+                bubbleSizeDp = prefs[Keys.BUBBLE_SIZE] ?: 64f,
+                bubbleAlpha = prefs[Keys.BUBBLE_ALPHA] ?: 0.92f,
+                animationSpeed = prefs[Keys.ANIMATION_SPEED] ?: 1.0f,
+                edgeSnappingEnabled = prefs[Keys.EDGE_SNAPPING] ?: true,
+                idleAnimationEnabled = prefs[Keys.IDLE_ANIMATION] ?: true,
+                bubblePosX = prefs[Keys.BUBBLE_POS_X] ?: 24,
+                bubblePosY = prefs[Keys.BUBBLE_POS_Y] ?: 360,
+                maxConcurrentApiRequests = prefs[Keys.MAX_CONCURRENT_API] ?: 3,
+                maxTaskCount = prefs[Keys.MAX_TASK_COUNT] ?: 10,
+                actionTimeoutSeconds = prefs[Keys.ACTION_TIMEOUT_SEC] ?: 15,
+                retryCount = prefs[Keys.RETRY_COUNT] ?: 1,
+                confirmSensitiveActions = prefs[Keys.CONFIRM_SENSITIVE] ?: true,
+                localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: false,
+                screenSharingEnabled = prefs[Keys.SCREEN_SHARING] ?: false,
+                microphoneAllowed = prefs[Keys.MIC_ALLOWED] ?: true,
+                cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
+                personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
+                preferredUserName = prefs[Keys.PREFERRED_USER_NAME] ?: ""
+            )
+            val updated = transform(current)
+            prefs[Keys.SELECTED_MODEL] = updated.selectedModel
+            prefs[Keys.CREATIVITY] = updated.creativity
+            prefs[Keys.RESPONSE_LENGTH] = updated.responseLength
+            prefs[Keys.MEMORY_ENABLED] = updated.memoryEnabled
+            prefs[Keys.WAKE_PHRASE] = updated.wakePhrase
+            prefs[Keys.WAKE_SENSITIVITY] = updated.wakeSensitivity
+            prefs[Keys.ASSISTANT_LANGUAGE] = updated.assistantLanguage
+            prefs[Keys.SPEAKING_SPEED] = updated.speakingSpeed
+            prefs[Keys.SPEAKING_VOLUME] = updated.speakingVolume
+            prefs[Keys.VOICE_ACTIVATION] = updated.voiceActivationEnabled
+            prefs[Keys.NOISE_SUPPRESSION] = updated.noiseSuppressionEnabled
+            prefs[Keys.INTERRUPT_MODE] = updated.interruptModeEnabled
+            prefs[Keys.FLOATING_BUBBLE] = updated.floatingBubbleEnabled
+            prefs[Keys.BUBBLE_SIZE] = updated.bubbleSizeDp
+            prefs[Keys.BUBBLE_ALPHA] = updated.bubbleAlpha
+            prefs[Keys.ANIMATION_SPEED] = updated.animationSpeed
+            prefs[Keys.EDGE_SNAPPING] = updated.edgeSnappingEnabled
+            prefs[Keys.IDLE_ANIMATION] = updated.idleAnimationEnabled
+            prefs[Keys.BUBBLE_POS_X] = updated.bubblePosX
+            prefs[Keys.BUBBLE_POS_Y] = updated.bubblePosY
+            prefs[Keys.MAX_CONCURRENT_API] = updated.maxConcurrentApiRequests
+            prefs[Keys.MAX_TASK_COUNT] = updated.maxTaskCount
+            prefs[Keys.ACTION_TIMEOUT_SEC] = updated.actionTimeoutSeconds
+            prefs[Keys.RETRY_COUNT] = updated.retryCount
+            prefs[Keys.CONFIRM_SENSITIVE] = updated.confirmSensitiveActions
+            prefs[Keys.LOCAL_ONLY_MODE] = updated.localOnlyMode
+            prefs[Keys.SCREEN_SHARING] = updated.screenSharingEnabled
+            prefs[Keys.MIC_ALLOWED] = updated.microphoneAllowed
+            prefs[Keys.CAMERA_ALLOWED] = updated.cameraAllowed
+            prefs[Keys.PERSONALIZATION] = updated.personalizationEnabled
+            prefs[Keys.PREFERRED_USER_NAME] = updated.preferredUserName
+        }
+    }
+
+    suspend fun saveBubblePosition(x: Int, y: Int) {
+        context.humeraDataStore.edit { prefs ->
+            prefs[Keys.BUBBLE_POS_X] = x
+            prefs[Keys.BUBBLE_POS_Y] = y
+        }
+    }
+
+    suspend fun toggleFavoriteApp(packageName: String) {
+        context.humeraDataStore.edit { prefs ->
+            val set = (prefs[Keys.FAVORITE_PACKAGES] ?: emptySet()).toMutableSet()
+            if (!set.add(packageName)) set.remove(packageName)
+            prefs[Keys.FAVORITE_PACKAGES] = set
+        }
+    }
+
+    suspend fun setAppAlias(alias: String, packageName: String) {
+        val cleanAlias = alias.trim().lowercase()
+        if (cleanAlias.isEmpty()) return
+        context.humeraDataStore.edit { prefs ->
+            val current = (prefs[Keys.APP_ALIASES] ?: emptySet())
+                .filterNot { it.endsWith("=$packageName") || it.startsWith("$cleanAlias=") }
+                .toMutableSet()
+            current.add("$cleanAlias=$packageName")
+            prefs[Keys.APP_ALIASES] = current
+        }
+    }
+}

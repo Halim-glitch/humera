@@ -1,0 +1,173 @@
+package com.example.accessibility.service
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.example.core.database.SensitiveDataGuard
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+class HumeraAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: HumeraAccessibilityService? = null
+            private set
+
+        private val _isServiceConnected = MutableStateFlow(false)
+        val isServiceConnected: StateFlow<Boolean> = _isServiceConnected.asStateFlow()
+
+        private val _activePackageName = MutableStateFlow("")
+        val activePackageName: StateFlow<String> = _activePackageName.asStateFlow()
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        _isServiceConnected.value = true
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString()
+        if (!pkg.isNullOrBlank()) {
+            _activePackageName.value = pkg
+        }
+    }
+
+    override fun onInterrupt() = Unit
+
+    override fun onDestroy() {
+        instance = null
+        _isServiceConnected.value = false
+        super.onDestroy()
+    }
+
+    fun performSwipeGesture(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 320L): Boolean {
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun performTapGesture(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun findNodeByQuery(query: String): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val byText = root.findAccessibilityNodeInfosByText(query)
+        val safeMatch = byText.firstOrNull { !it.isPassword }
+        if (safeMatch != null) return safeMatch
+        return searchNodeRecursively(root, query.lowercase())
+    }
+
+    private fun searchNodeRecursively(node: AccessibilityNodeInfo?, queryLower: String): AccessibilityNodeInfo? {
+        if (node == null || node.isPassword) return null
+        val text = node.text?.toString().orEmpty().lowercase()
+        val desc = node.contentDescription?.toString().orEmpty().lowercase()
+        val viewId = node.viewIdResourceName.orEmpty().lowercase()
+        if (text.contains(queryLower) || desc.contains(queryLower) || viewId.contains(queryLower)) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = searchNodeRecursively(node.getChild(i), queryLower)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun findFirstScrollableNode(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        return findScrollableRecursive(root)
+    }
+
+    private fun findScrollableRecursive(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isScrollable) return node
+        for (i in 0 until node.childCount) {
+            val found = findScrollableRecursive(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun findEditableNode(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable && !focused.isPassword) return focused
+        return findEditableRecursive(root)
+    }
+
+    private fun findEditableRecursive(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null || node.isPassword) return null
+        if (node.isEditable) return node
+        for (i in 0 until node.childCount) {
+            val found = findEditableRecursive(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun setTextOnNode(node: AccessibilityNodeInfo, text: String): Boolean {
+        if (node.isPassword) return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /** Produces a privacy-filtered summary of visible accessible UI nodes (omits passwords & OTPs). */
+    fun buildSafeHierarchySummary(maxNodes: Int = 35): String {
+        val root = rootInActiveWindow ?: return "No active accessible window."
+        val items = mutableListOf<String>()
+        collectSafeLabels(root, items, maxNodes)
+        val pkg = root.packageName?.toString().orEmpty()
+        return buildString {
+            if (pkg.isNotBlank()) append("Package: $pkg\n")
+            if (items.isEmpty()) {
+                append("No readable non-sensitive UI labels found.")
+            } else {
+                append(items.joinToString("\n"))
+            }
+        }
+    }
+
+    private fun collectSafeLabels(
+        node: AccessibilityNodeInfo?,
+        output: MutableList<String>,
+        maxNodes: Int
+    ) {
+        if (node == null || output.size >= maxNodes) return
+        if (node.isPassword) return
+
+        val rawText = node.text?.toString()?.trim().orEmpty()
+        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        val label = rawText.ifBlank { rawDesc }
+
+        if (label.isNotBlank() && !SensitiveDataGuard.containsSensitiveSecret(label)) {
+            val roleTag = when {
+                node.isEditable -> "[Input]"
+                node.isClickable -> "[Button]"
+                node.isScrollable -> "[Scrollable]"
+                else -> "[Text]"
+            }
+            output.add("$roleTag ${label.take(80)}")
+        }
+        for (i in 0 until node.childCount) {
+            if (output.size >= maxNodes) break
+            collectSafeLabels(node.getChild(i), output, maxNodes)
+        }
+    }
+}

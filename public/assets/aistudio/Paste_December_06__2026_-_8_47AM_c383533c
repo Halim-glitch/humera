@@ -1,0 +1,1060 @@
+# PROJECT: JARVIS AI — ADVANCED ANDROID PERSONAL OPERATING ASSISTANT
+
+## ROLE AND RESPONSIBILITY
+
+Act as a Principal Android Engineer, AI Systems Architect, Senior UI/UX Designer, Kotlin Developer, Android Accessibility Specialist, Voice AI Engineer, and Automation Engineer.
+
+Build a complete, production-oriented Android AI Assistant named **JARVIS AI**.
+
+This must not be a basic chatbot or a voice assistant that only responds with text. It must be an intelligent, voice-controlled Android operating assistant that can understand natural language, observe the currently visible screen with user permission, interact with supported Android interfaces, execute multiple tasks, and maintain natural real-time conversations.
+
+The application must work in these modes:
+
+1. Main application open.
+2. Main application minimized.
+3. Main application removed from recent apps, where Android permits the required foreground service to continue.
+4. Floating assistant visible over other applications.
+5. Screen locked, with only permitted lock-screen assistant functionality.
+6. Background voice activation when the selected Android assistant integration and OS restrictions permit it.
+
+IMPORTANT: Never pretend that an Android API provides unrestricted control. Implement actual supported APIs, provide fallbacks, and clearly identify functions that require user interaction, special permissions, device-owner privileges, or system-level privileges.
+
+---
+
+# PART 1 — TECHNOLOGY STACK
+
+Use the following technologies:
+
+- Programming Language: Kotlin.
+- UI: Jetpack Compose.
+- Architecture: MVVM + Clean Architecture.
+- Dependency Injection: Hilt.
+- Asynchronous Processing: Kotlin Coroutines + Flow.
+- Local Database: Room.
+- Preferences: DataStore.
+- Networking: Retrofit + OkHttp.
+- JSON: Kotlin Serialization.
+- Image Processing: ML Kit where appropriate.
+- Speech Recognition: Android SpeechRecognizer and/or a supported streaming speech API.
+- Text To Speech: Android TextToSpeech and configurable cloud TTS.
+- AI Engine: Gemini API.
+- Real-time AI: Gemini Live API, where the selected model and API support the required audio interaction.
+- Background execution: Android Foreground Services.
+- Screen interaction: AccessibilityService.
+- Screen capture: MediaProjection.
+- Floating UI: WindowManager TYPE_APPLICATION_OVERLAY.
+- Camera: CameraX.
+- Notifications: NotificationListenerService with user authorization.
+- Task scheduling: WorkManager.
+- Secure storage: Android Keystore.
+
+Use current stable Android SDK and compatible dependency versions. Verify API availability and deprecation before implementation.
+
+Do not use Flutter, React Native, or a web application as the main application. This must be a native Android Kotlin application.
+
+---
+
+# PART 2 — JARVIS VISUAL IDENTITY AND UI DESIGN
+
+Create a premium futuristic AI interface.
+
+Design language:
+
+- Dark black and deep navy background.
+- Neon cyan and electric blue primary accents.
+- Subtle purple highlights.
+- Glassmorphism panels.
+- Holographic borders.
+- Smooth 3D-inspired animations.
+- Futuristic typography.
+- Premium spacing and responsive layouts.
+- No excessive gradients.
+- No cluttered dashboard.
+- No tablet-style layout on phones.
+
+The application must be designed primarily for mobile screens.
+
+Support different phone sizes, display cutouts, navigation bars, and portrait orientation. Landscape should also be handled gracefully.
+
+## 2.1 Floating Jarvis Logo
+
+Create an animated circular floating assistant logo.
+
+Appearance:
+- Circular holographic energy core.
+- Glowing cyan outer ring.
+- Small particles orbiting around the core.
+- Animated inner energy waves.
+- Subtle breathing effect.
+- Transparent background outside the circular element.
+
+Interaction:
+- Tap once: Open compact Jarvis interface.
+- Tap twice: Expand full assistant panel.
+- Long press: Show quick settings.
+- Drag: Move the floating logo.
+- Swipe away: Hide the bubble, not silently disable all services.
+- Edge snapping: Automatically move to the nearest screen edge.
+- Remember the last floating position.
+
+Animation states:
+
+IDLE:
+Slow breathing animation and subtle glow.
+
+LISTENING:
+Sound-reactive circular waveform.
+
+THINKING:
+Rotating holographic rings and particle movement.
+
+EXECUTING:
+Progress ring with active task indicators.
+
+SPEAKING:
+Audio-reactive pulse and animated energy core.
+
+ERROR:
+Red warning pulse with a clear error indicator.
+
+PAUSED:
+Dimmed core with a pause symbol.
+
+Animations must be smooth, battery-efficient, and configurable.
+
+## 2.2 Main Dashboard
+
+Create the following screen:
+
+TOP HEADER:
+- JARVIS AI logo.
+- Online/offline status.
+- Microphone status.
+- Settings icon.
+- Profile icon.
+
+CENTER:
+- Large animated Jarvis core.
+- Listening/Thinking/Speaking state.
+- Voice waveform.
+- Tap-to-talk button.
+
+CONVERSATION:
+- User messages.
+- Jarvis responses.
+- Live transcription.
+- Execution progress.
+- Task completion status.
+
+BOTTOM:
+- Microphone.
+- Keyboard input.
+- Stop button.
+- Screen understanding shortcut.
+- Camera shortcut.
+- Task manager shortcut.
+
+## 2.3 Navigation
+
+Use a premium bottom navigation system:
+
+1. Home.
+2. Conversations.
+3. Automation.
+4. Device Control.
+5. Settings.
+
+Create dedicated screens for each module.
+
+---
+
+# PART 3 — VOICE ACTIVATION SYSTEM
+
+This is one of the most important features.
+
+Jarvis should support a configurable wake phrase:
+
+- Hey Jarvis.
+- Okay Jarvis.
+- Jarvis.
+
+Allow users to select their preferred wake phrase.
+
+Implement a modular WakeWordEngine.
+
+Required behavior:
+
+1. User enables voice activation.
+2. User grants microphone permission.
+3. Application explains the background microphone behavior.
+4. Start the supported foreground voice service while the application is in an eligible state.
+5. Detect the configured wake phrase.
+6. Activate the conversation interface.
+7. Start streaming microphone audio to the configured AI engine.
+8. Start listening for the user's command.
+
+When the user says "Stop listening", immediately stop the current recording session.
+
+When the user says "Be quiet", stop TTS playback.
+
+When the user says "Cancel everything", cancel cancellable pending actions.
+
+When the user says "Jarvis sleep", enter sleep mode.
+
+When the user says "Jarvis wake up", resume only if the required service and permissions remain available.
+
+IMPORTANT:
+Do not claim that an ordinary Android application can continuously listen after being force-stopped or can bypass Android microphone background restrictions.
+
+Prefer Android's official VoiceInteractionService/default-assistant integration when appropriate. Provide an explicit fallback using a foreground service initiated while the app is eligible.
+
+Provide:
+- Wake word sensitivity.
+- Noise filtering.
+- False activation prevention.
+- Voice activity detection.
+- Silence detection.
+- Audio session management.
+- Battery optimization guidance.
+- Microphone status indicator.
+- Privacy controls.
+
+---
+
+# PART 4 — REAL-TIME CONVERSATION ENGINE
+
+Jarvis must support natural, low-latency, interruptible conversation.
+
+Required pipeline:
+
+Microphone Input
+       ↓
+Audio Capture
+       ↓
+Voice Activity Detection
+       ↓
+Speech Recognition / Streaming Audio
+       ↓
+Gemini AI
+       ↓
+Intent Understanding
+       ↓
+Conversation / Action Decision
+       ↓
+Response Generation
+       ↓
+Streaming Text To Speech
+       ↓
+Speaker Output
+
+Requirements:
+
+- Streaming responses.
+- Partial transcription.
+- Low-latency speech output.
+- Conversation memory.
+- Context-aware responses.
+- Hindi, Bengali, and English support.
+- Language auto-detection.
+- Configurable assistant voice.
+- Adjustable speaking speed.
+- Adjustable volume.
+- Natural conversational tone.
+
+## Interrupt Handling
+
+If Jarvis is speaking and the user starts speaking:
+
+1. Detect new user speech.
+2. Stop or pause current TTS immediately.
+3. Cancel the current speech output stream.
+4. Prioritize the user's new utterance.
+5. Update the conversation context.
+6. Process the new command.
+
+Do not wait for the current sentence to finish.
+
+Support barge-in during AI speech.
+
+Implement proper cancellation using coroutine cancellation, session IDs, and audio playback state management.
+
+---
+
+# PART 5 — ADVANCED SCREEN UNDERSTANDING
+
+Jarvis must be able to understand the currently visible Android screen.
+
+Implement a ScreenUnderstandingEngine.
+
+Use MediaProjection after obtaining the required user consent.
+
+Workflow:
+
+1. User activates screen sharing.
+2. Android displays its official screen-capture permission dialog.
+3. User grants permission.
+4. Start the appropriate MediaProjection foreground service.
+5. Capture the permitted screen content.
+6. Resize and compress the image.
+7. Send the image to a vision-capable Gemini model.
+8. Receive structured screen analysis.
+9. Interpret the user's instruction.
+10. Execute supported actions through AccessibilityService.
+
+Screen analysis should identify:
+
+- Visible text.
+- Buttons.
+- Input fields.
+- Icons.
+- Navigation elements.
+- Dialog boxes.
+- App name, when identifiable.
+- Scrollable regions.
+- Selected items.
+- Loading indicators.
+- Error messages.
+- Screen hierarchy.
+
+Example:
+
+User: "Jarvis, Instagram kholo."
+
+Jarvis:
+- Opens Instagram using the appropriate Android app launch mechanism.
+- Waits for the screen to stabilize.
+- Analyzes the visible interface if screen capture is enabled.
+- Reports what it can see.
+
+User: "Is account ko search karo."
+
+Jarvis:
+- Identifies the search interface.
+- Opens the search field.
+- Enters the requested account name.
+- Waits for search results.
+- Analyzes the result screen.
+- Reports the result.
+
+Never assume that a tap succeeded. Verify the resulting screen state.
+
+Privacy:
+- Never capture a screen without the required user authorization.
+- Avoid transmitting password fields, OTPs, banking credentials, or sensitive screen contents to AI.
+- Provide a pause screen-sharing control.
+- Do not bypass Android secure-window protections.
+
+---
+
+# PART 6 — COMPLETE ACCESSIBILITY AUTOMATION ENGINE
+
+Create a dedicated AccessibilityService.
+
+Implement supported actions:
+
+- GLOBAL_ACTION_BACK.
+- GLOBAL_ACTION_HOME.
+- GLOBAL_ACTION_RECENTS.
+- GLOBAL_ACTION_NOTIFICATIONS.
+- GLOBAL_ACTION_QUICK_SETTINGS.
+- GLOBAL_ACTION_POWER_DIALOG, where supported.
+- Scroll forward.
+- Scroll backward.
+- Click accessible elements.
+- Long click accessible elements.
+- Set text in supported editable fields.
+- Swipe gestures.
+- Tap gestures.
+- Read accessible UI descriptions.
+- Find elements by text or accessibility identifiers.
+- Wait for UI state changes.
+
+Create a reusable command interface:
+
+AccessibilityController:
+- clickElement()
+- longClickElement()
+- scrollUp()
+- scrollDown()
+- swipeLeft()
+- swipeRight()
+- swipeUp()
+- swipeDown()
+- typeText()
+- pressBack()
+- openNotifications()
+- openQuickSettings()
+- navigateHome()
+- inspectCurrentScreen()
+
+Requirements:
+
+- Handle unavailable elements.
+- Handle changing UI hierarchies.
+- Avoid accidental repeated taps.
+- Verify action completion.
+- Provide timeouts.
+- Support cancellation.
+- Never use hidden APIs or exploit permissions.
+- Respect secure windows and sensitive input fields.
+
+The user must manually enable Accessibility Service through Android Settings. Never attempt to enable it secretly.
+
+---
+
+# PART 7 — MULTI-COMMAND EXECUTION ENGINE
+
+Jarvis must understand multiple commands in one sentence.
+
+Example:
+
+"Jarvis, Chrome kholo, Google par weather search karo, YouTube kholo, mera favourite video search karo aur volume 40 percent kar do."
+
+Another example:
+
+"Instagram kholo, profile search karo, screen scroll karo, WhatsApp kholo aur mujhe message draft karke dikhao."
+
+Create an Advanced Task Orchestrator.
+
+Architecture:
+
+Voice Input
+    ↓
+Intent Parser
+    ↓
+Command Decomposition
+    ↓
+Task Planner
+    ↓
+Dependency Analyzer
+    ↓
+Execution Queue
+    ↓
+Permission Validator
+    ↓
+Action Executor
+    ↓
+Result Verification
+    ↓
+Final Response
+
+Represent every action using structured JSON.
+
+Example schema:
+
+{
+  "task_id": "unique_id",
+  "intent": "multi_action",
+  "actions": [
+    {
+      "id": "action_1",
+      "type": "open_app",
+      "target": "com.android.chrome",
+      "depends_on": [],
+      "risk": "low"
+    },
+    {
+      "id": "action_2",
+      "type": "search_web",
+      "target": "weather",
+      "depends_on": ["action_1"],
+      "risk": "low"
+    }
+  ]
+}
+
+Build a task scheduler that supports:
+
+- Up to 10 requested actions in one command.
+- Sequential execution.
+- Parallel execution for genuinely independent tasks.
+- Dependency management.
+- Priority management.
+- Task cancellation.
+- Retry policies.
+- Timeout handling.
+- Progress tracking.
+- Execution logs.
+- Failure recovery.
+
+IMPORTANT:
+Ten actions must not mean ten uncontrolled simultaneous screen taps.
+
+UI-dependent tasks must run sequentially. Independent API calls may run in parallel with bounded concurrency.
+
+Example:
+
+Task 1: Open Chrome.
+Task 2: Search a website.
+Task 3: Open another application.
+Task 4: Adjust permitted settings.
+
+Jarvis must show:
+
+- 4 tasks detected.
+- Current task.
+- Completed tasks.
+- Pending tasks.
+- Failed tasks.
+- Overall progress.
+
+For sensitive actions such as sending messages, making payments, deleting data, posting content, or initiating calls, request explicit confirmation before execution.
+
+---
+
+# PART 8 — ANDROID DEVICE CONTROL MODULE
+
+Create a dedicated DeviceControlManager.
+
+Implement supported functionality:
+
+1. Read battery level.
+2. Read charging status.
+3. Read network connectivity.
+4. Open Wi-Fi settings.
+5. Open Bluetooth settings.
+6. Open display settings.
+7. Open sound settings.
+8. Open application settings.
+9. Adjust volume through supported APIs.
+10. Control flashlight when permitted.
+11. Open camera.
+12. Launch installed applications.
+13. Open notifications.
+14. Open quick settings.
+15. Navigate Home.
+16. Navigate Back.
+17. Control supported media playback.
+18. Read permitted notification information.
+19. Open location settings.
+20. Check available storage.
+
+Where direct control is restricted, open the appropriate Android Settings page and guide the user.
+
+Do not claim that ordinary third-party applications can silently change every protected system setting.
+
+---
+
+# PART 9 — CAMERA INTELLIGENCE
+
+Create CameraAIManager using CameraX.
+
+Features:
+
+- Front camera preview.
+- Rear camera preview.
+- Photo capture.
+- Video capture.
+- Flashlight control.
+- Camera switching.
+- Image analysis.
+- Object recognition.
+- OCR.
+- Visual question answering.
+- Camera-based voice interaction.
+
+Example:
+
+User: "Jarvis, camera kholo."
+
+Jarvis:
+- Opens camera interface.
+- Shows live preview.
+- Waits for further instructions.
+
+User: "What is in front of me?"
+
+Jarvis:
+- Captures a permitted image.
+- Sends it to the vision model if authorized.
+- Describes the visible objects.
+
+Camera must never activate secretly.
+
+Display clear camera-use status and provide immediate stop controls.
+
+---
+
+# PART 10 — APP CONTROL SYSTEM
+
+Create InstalledAppManager.
+
+Features:
+
+- Read launchable installed applications.
+- Display app names and icons.
+- Search applications.
+- Launch applications.
+- Open supported app-specific settings.
+- Check whether an app is available.
+- Manage favourite apps.
+- Create custom voice aliases.
+
+Example commands:
+
+"Open WhatsApp."
+"Open Chrome."
+"Open YouTube."
+"Open Instagram."
+"Close the current screen."
+"Go back."
+"Go home."
+
+Do not claim unrestricted force-stop or arbitrary uninstall access. Use supported Android APIs and confirmation-based system interfaces.
+
+---
+
+# PART 11 — API ARCHITECTURE
+
+Create a modular API architecture.
+
+## AI Provider
+
+GeminiProvider:
+- API configuration.
+- Model selection.
+- Text generation.
+- Structured output.
+- Vision requests.
+- Streaming responses.
+- Error handling.
+- Token usage tracking.
+
+LiveVoiceProvider:
+- Real-time audio input.
+- Streaming conversation.
+- Audio output.
+- Interruption handling.
+- Session lifecycle.
+
+SpeechProvider:
+- Speech-to-text.
+- Language detection.
+- Partial transcripts.
+
+TTSProvider:
+- Voice selection.
+- Speech streaming.
+- Stop playback.
+- Audio focus management.
+
+## API Request Pipeline
+
+User Voice
+    ↓
+Audio Engine
+    ↓
+Speech / Live AI Provider
+    ↓
+Intent Detection
+    ↓
+Structured Task Plan
+    ↓
+Permission Validation
+    ↓
+Android Native Execution
+    ↓
+Action Verification
+    ↓
+AI Response
+    ↓
+TTS Output
+
+## Gemini API
+
+Use a dedicated repository layer.
+
+Implement:
+- Configurable model name.
+- API key configuration.
+- Request timeout.
+- Retry with exponential backoff.
+- Rate-limit handling.
+- Network error handling.
+- Structured JSON response parsing.
+- Streaming response support.
+- Cancellation.
+- Request IDs.
+- Usage monitoring.
+
+Do not hardcode API keys in source code or commit them to GitHub.
+
+For production, use a secure backend to protect provider credentials. Keep sensitive user data encrypted and transmit only necessary information.
+
+Create a provider abstraction so different AI models can be added later without changing the automation engine.
+
+---
+
+# PART 12 — SETTINGS SCREEN
+
+Build a comprehensive settings section.
+
+### AI SETTINGS
+- AI provider.
+- Model selection.
+- API key configuration.
+- Response creativity.
+- Response length.
+- Memory settings.
+- Conversation history.
+- Clear conversation history.
+
+### VOICE SETTINGS
+- Wake phrase.
+- Wake sensitivity.
+- Assistant language.
+- Assistant voice.
+- Speaking speed.
+- Speaking volume.
+- Voice activation.
+- Noise cancellation.
+- Interrupt mode.
+
+### FLOATING LOGO SETTINGS
+- Enable floating bubble.
+- Logo size.
+- Transparency.
+- Animation speed.
+- Position.
+- Edge snapping.
+- Idle animation.
+- Hide/show controls.
+
+### DEVICE PERMISSIONS
+- Microphone.
+- Camera.
+- Notifications.
+- Accessibility.
+- Overlay.
+- Screen capture.
+- Battery optimization.
+- Assistant role.
+
+Show permission status accurately:
+Granted / Not Granted / Restricted / Needs Setup.
+
+### AUTOMATION SETTINGS
+- Maximum concurrent API requests.
+- Maximum task count.
+- Action timeout.
+- Retry count.
+- Confirmation rules.
+- Execution history.
+- Automation permissions.
+
+### PRIVACY SETTINGS
+- Local-only mode where supported.
+- Screen sharing toggle.
+- Microphone toggle.
+- Camera toggle.
+- Conversation deletion.
+- Data retention.
+- API data disclosure.
+
+---
+
+# PART 13 — LOCK SCREEN AND BACKGROUND OPERATION
+
+Implement the best possible supported Android assistant experience.
+
+Required:
+
+- Floating bubble while the service is running.
+- Appropriate foreground notification.
+- Notification action to pause Jarvis.
+- Notification action to open Jarvis.
+- Notification action to stop the service.
+- Assistant role integration where available.
+- Lock-screen-safe voice interaction where supported.
+- Wake-word integration only through a permitted audio lifecycle.
+- Resume after eligible service interruption.
+- Battery optimization guidance.
+
+On a secure lock screen:
+
+- Do not bypass PIN, password, pattern, or biometric authentication.
+- Do not extract protected lock-screen content.
+- Allow only authorized assistant operations.
+- For protected actions, request device authentication.
+- Never store or request the user's lock-screen password.
+
+The application must clearly explain which features work while locked and which require unlocking.
+
+---
+
+# PART 14 — MEMORY AND PERSONALIZATION
+
+Create JarvisMemoryManager.
+
+Remember user-approved information:
+
+- Preferred name.
+- Preferred language.
+- Favourite applications.
+- Frequently used commands.
+- Preferred assistant voice.
+- Custom command aliases.
+- Personal automation routines.
+
+Use Room for local structured storage.
+
+Use DataStore for configuration.
+
+Allow users to:
+- View stored memory.
+- Edit memory.
+- Delete individual memory items.
+- Clear all conversation history.
+- Disable personalization.
+
+Never store PINs, passwords, OTPs, banking credentials, or other authentication secrets.
+
+---
+
+# PART 15 — PERFORMANCE AND STABILITY
+
+The application must be designed to avoid:
+
+- Application Not Responding errors.
+- Memory leaks.
+- Coroutine leaks.
+- Audio session conflicts.
+- Duplicate microphone sessions.
+- Duplicate floating windows.
+- Endless API requests.
+- Repeated accidental taps.
+- Unhandled exceptions.
+- Background service crashes.
+
+Implement:
+
+- Lifecycle-aware components.
+- Structured concurrency.
+- StateFlow.
+- Proper resource cleanup.
+- Network connectivity monitoring.
+- API rate limiting.
+- Request deduplication.
+- Cancellation tokens.
+- Watchdog and recovery logic.
+- Structured logging.
+- Crash reporting with privacy controls.
+
+The UI must remain responsive during AI processing and task execution.
+
+---
+
+# PART 16 — PROJECT STRUCTURE
+
+Use a clean and modular architecture.
+
+com.jarvis.ai/
+│
+├── core/
+│   ├── common/
+│   ├── network/
+│   ├── database/
+│   ├── security/
+│   └── permissions/
+│
+├── data/
+│   ├── repository/
+│   ├── local/
+│   └── remote/
+│
+├── domain/
+│   ├── models/
+│   ├── usecases/
+│   └── interfaces/
+│
+├── ai/
+│   ├── gemini/
+│   ├── live/
+│   ├── vision/
+│   ├── memory/
+│   └── intent/
+│
+├── voice/
+│   ├── wakeword/
+│   ├── speech/
+│   ├── tts/
+│   └── audio/
+│
+├── automation/
+│   ├── planner/
+│   ├── orchestrator/
+│   ├── executor/
+│   ├── scheduler/
+│   └── verification/
+│
+├── accessibility/
+│   ├── service/
+│   └── controller/
+│
+├── screen/
+│   ├── capture/
+│   └── understanding/
+│
+├── floating/
+│   ├── overlay/
+│   ├── animation/
+│   └── service/
+│
+├── camera/
+│
+├── device/
+│
+├── ui/
+│   ├── dashboard/
+│   ├── conversation/
+│   ├── automation/
+│   ├── devicecontrol/
+│   ├── settings/
+│   └── components/
+│
+└── service/
+    ├── JarvisForegroundService.kt
+    ├── VoiceService.kt
+    └── NotificationService.kt
+
+Adapt the structure if required, but maintain clear separation of responsibilities.
+
+---
+
+# PART 17 — DEVELOPMENT PHASES
+
+Do not attempt to generate a huge incomplete application in one response.
+
+Build in the following phases.
+
+PHASE 1:
+- Android project setup.
+- Theme.
+- Navigation.
+- Dashboard.
+- Animated Jarvis core.
+- Floating logo UI.
+
+PHASE 2:
+- Voice input.
+- Speech recognition.
+- Text-to-speech.
+- Gemini integration.
+- Streaming conversation.
+
+PHASE 3:
+- Floating overlay.
+- Foreground service.
+- Wake-word architecture.
+- Background lifecycle management.
+
+PHASE 4:
+- Accessibility service.
+- Screen capture.
+- Screen understanding.
+- UI interaction.
+
+PHASE 5:
+- Task planner.
+- Multi-command execution.
+- Parallel task management.
+- Task cancellation.
+- Verification.
+
+PHASE 6:
+- Camera.
+- Device controls.
+- App launching.
+- Notifications.
+
+PHASE 7:
+- Memory.
+- Advanced settings.
+- Security.
+- Error handling.
+
+PHASE 8:
+- Testing.
+- Performance optimization.
+- APK generation.
+- Release configuration.
+
+At the end of each phase:
+1. Provide all required source files.
+2. Explain where every file belongs.
+3. Explain dependencies.
+4. Explain Android permissions.
+5. Provide build and testing instructions.
+6. Fix compilation errors before moving to the next phase.
+
+Never replace real functionality with fake buttons, dummy responses, simulated API calls, or hardcoded success messages.
+
+---
+
+# PART 18 — TESTING REQUIREMENTS
+
+Test the following scenarios:
+
+1. Launch Jarvis.
+2. Enable floating bubble.
+3. Minimize the app.
+4. Open another app.
+5. Activate Jarvis using the configured supported wake mechanism.
+6. Ask a question.
+7. Interrupt Jarvis while speaking.
+8. Open an application using voice.
+9. Scroll a page using voice.
+10. Analyze a permitted screen capture.
+11. Execute five sequential commands.
+12. Execute ten commands with dependency handling.
+13. Cancel running tasks.
+14. Handle lost internet.
+15. Handle Gemini API errors.
+16. Handle microphone permission denial.
+17. Handle Accessibility Service disabled.
+18. Handle screen capture permission revoked.
+19. Test battery optimization behavior.
+20. Test locked-device restrictions.
+
+Create automated unit tests, integration tests, and device-level tests.
+
+---
+
+# PART 19 — FINAL EXPECTED RESULT
+
+The final application must feel like a premium personal AI operating assistant.
+
+It should have:
+
+- A beautiful animated floating Jarvis logo.
+- A futuristic mobile dashboard.
+- Natural live voice conversation.
+- Immediate speech interruption.
+- Configurable wake phrase.
+- Background assistant functionality within Android limits.
+- Screen understanding.
+- Accessibility-based interaction.
+- Camera intelligence.
+- Device control.
+- Application launching.
+- Multi-command execution.
+- Task management.
+- Persistent user preferences.
+- Secure API architecture.
+- Detailed settings.
+- Reliable error handling.
+
+MOST IMPORTANT DEVELOPMENT RULES:
+
+1. Build actual working Kotlin code.
+2. Do not generate only UI mockups.
+3. Do not create fake permissions.
+4. Do not bypass Android security.
+5. Do not claim unsupported functionality works.
+6. Do not expose API keys.
+7. Do not silently capture audio, camera, screen, or notifications.
+8. Preserve Android lifecycle requirements.
+9. Do not break existing working modules when extending the project.
+10. Prioritize mobile usability, responsiveness, performance, and reliability.
+
+Start with PHASE 1. First provide the complete architecture and project setup, then implement the actual files one by one. Continue phase by phase until the complete application is built.

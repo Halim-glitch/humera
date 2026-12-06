@@ -1,0 +1,6 @@
+{
+  "name": "Humera",
+  "description": "Advanced voice-controlled Android personal AI operating assistant with real-time Gemini conversation, screen understanding, accessibility automation, camera vision, and device control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
