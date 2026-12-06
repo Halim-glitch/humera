@@ -26,12 +26,16 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -72,6 +76,7 @@ fun ConversationScreen(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var draftMessage by remember { mutableStateOf("") }
+    var showClearConfirm by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val filtered = remember(messages, searchQuery) {
@@ -107,7 +112,7 @@ fun ConversationScreen(
                 )
             }
             IconButton(
-                onClick = onClearHistory,
+                onClick = { showClearConfirm = true },
                 modifier = Modifier
                     .size(48.dp)
                     .clip(CircleShape)
@@ -265,6 +270,31 @@ fun ConversationScreen(
                 }
             }
         }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            containerColor = DeepGlassSurface,
+            titleContentColor = StarlightWhite,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = { Text("Clear Conversation History?") },
+            text = { Text("This permanently deletes all saved Humera chat messages from local Room storage.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AlertCrimson, contentColor = StarlightWhite)
+                ) {
+                    Text("Clear All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

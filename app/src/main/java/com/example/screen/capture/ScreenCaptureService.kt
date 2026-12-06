@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,6 +21,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,8 +41,45 @@ object ScreenCaptureSessionHolder {
     private val _isProjectionActive = MutableStateFlow(false)
     val isProjectionActive: StateFlow<Boolean> = _isProjectionActive.asStateFlow()
 
-    internal fun setActive(active: Boolean) {
+    private val _lastTerminationReason = MutableStateFlow<String?>(null)
+    val lastTerminationReason: StateFlow<String?> = _lastTerminationReason.asStateFlow()
+
+    internal fun setActive(active: Boolean, terminationReason: String? = null) {
         _isProjectionActive.value = active
+        if (!active && terminationReason != null) {
+            _lastTerminationReason.value = terminationReason
+        } else if (active) {
+            _lastTerminationReason.value = null
+        }
+    }
+
+    /** Detects whether a captured frame is uniformly black (e.g., FLAG_SECURE banking/auth window). */
+    fun isFrameLikelySecureBlackout(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return true
+        val stepX = (bitmap.width / 8).coerceAtLeast(1)
+        val stepY = (bitmap.height / 8).coerceAtLeast(1)
+        var nonDarkPixels = 0
+        var x = stepX / 2
+        while (x < bitmap.width) {
+            var y = stepY / 2
+            while (y < bitmap.height) {
+                val pixel = bitmap.getPixel(x, y)
+                val lum = Color.red(pixel) + Color.green(pixel) + Color.blue(pixel)
+                if (lum > 18) {
+                    nonDarkPixels++
+                    if (nonDarkPixels >= 3) return false
+                }
+                y += stepY
+            }
+            x += stepX
+        }
+        return true
+    }
+
+    fun resetForTest() {
+        activeService = null
+        _isProjectionActive.value = false
+        _lastTerminationReason.value = null
     }
 }
 
@@ -61,7 +100,7 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopProjectionAndSelf()
+                stopProjectionAndSelf("Screen sharing stopped by user.")
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -74,19 +113,25 @@ class ScreenCaptureService : Service() {
                 }
 
                 if (resultData == null) {
-                    stopSelf()
+                    stopProjectionAndSelf("Missing MediaProjection user consent token.")
                     return START_NOT_STICKY
                 }
 
                 val notification = buildNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Unable to enter mediaProjection foreground state", e)
+                    stopProjectionAndSelf("Foreground media projection start failed.")
+                    return START_NOT_STICKY
                 }
 
                 try {
@@ -95,44 +140,68 @@ class ScreenCaptureService : Service() {
                     val projection = mpm.getMediaProjection(resultCode, resultData)
                     projection?.registerCallback(object : MediaProjection.Callback() {
                         override fun onStop() {
-                            ScreenCaptureSessionHolder.setActive(false)
+                            Log.i(TAG, "MediaProjection session revoked or stopped by system")
+                            mediaProjection = null
                             ScreenCaptureSessionHolder.activeService = null
+                            ScreenCaptureSessionHolder.setActive(false, "Screen capture permission was revoked or ended.")
+                            stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
+                        }
+
+                        override fun onCapturedContentResize(width: Int, height: Int) {
+                            Log.d(TAG, "Captured display resized to ${width}x${height}")
                         }
                     }, mainHandler)
                     mediaProjection = projection
-                    ScreenCaptureSessionHolder.activeService = this
+                    ScreenCaptureSessionHolder.activeService = if (projection != null) this else null
                     ScreenCaptureSessionHolder.setActive(projection != null)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to initialize MediaProjection", e)
-                    stopProjectionAndSelf()
+                    stopProjectionAndSelf("MediaProjection initialization failed.")
                 }
+            }
+            else -> {
+                stopProjectionAndSelf("Screen capture session requires fresh user consent.")
             }
         }
         return START_NOT_STICKY
     }
 
+    private fun resolveCaptureDimensions(): Triple<Int, Int, Int> {
+        val dm = resources.displayMetrics
+        val (fullW, fullH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val bounds = wm.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            dm.widthPixels to dm.heightPixels
+        }
+        val targetW = (fullW / 2).coerceIn(360, 1080)
+        val targetH = (fullH / 2).coerceIn(360, 1920)
+        return Triple(targetW, targetH, dm.densityDpi)
+    }
+
     suspend fun captureSingleFrame(): Bitmap? = suspendCancellableCoroutine { cont ->
         val projection = mediaProjection
-        if (projection == null) {
+        if (projection == null || !ScreenCaptureSessionHolder.isProjectionActive.value) {
             cont.resume(null)
             return@suspendCancellableCoroutine
         }
 
-        val dm = resources.displayMetrics
-        val width = (dm.widthPixels / 2).coerceAtLeast(360)
-        val height = (dm.heightPixels / 2).coerceAtLeast(640)
-        val density = dm.densityDpi
-
+        val (width, height, density) = resolveCaptureDimensions()
         val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         var virtualDisplay: VirtualDisplay? = null
         var finished = false
+        var timeoutRunnable: Runnable? = null
 
         fun cleanup() {
+            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            timeoutRunnable = null
             try {
                 virtualDisplay?.release()
             } catch (_: Exception) {
             }
+            virtualDisplay = null
             try {
                 imageReader.close()
             } catch (_: Exception) {
@@ -154,13 +223,16 @@ class ScreenCaptureService : Service() {
                 val pixelStride = plane.pixelStride
                 val rowStride = plane.rowStride
                 val rowPadding = rowStride - pixelStride * width
-                val raw = Bitmap.createBitmap(
-                    width + rowPadding / pixelStride,
-                    height,
-                    Bitmap.Config.ARGB_8888
-                )
+                val paddedWidth = width + (rowPadding / pixelStride)
+                val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
                 raw.copyPixelsFromBuffer(buffer)
-                Bitmap.createBitmap(raw, 0, 0, width, height)
+                if (paddedWidth != width) {
+                    val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
+                    raw.recycle()
+                    cropped
+                } else {
+                    raw
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Bitmap conversion failed", e)
                 null
@@ -172,6 +244,7 @@ class ScreenCaptureService : Service() {
         }, mainHandler)
 
         try {
+            // AUTO_MIRROR strictly respects FLAG_SECURE and never bypasses Android secure windows
             virtualDisplay = projection.createVirtualDisplay(
                 "HumeraScreenVision",
                 width,
@@ -186,15 +259,18 @@ class ScreenCaptureService : Service() {
             Log.e(TAG, "VirtualDisplay creation failed", e)
             cleanup()
             if (cont.isActive) cont.resume(null)
+            return@suspendCancellableCoroutine
         }
 
-        mainHandler.postDelayed({
+        val timeout = Runnable {
             if (!finished) {
                 finished = true
                 cleanup()
                 if (cont.isActive) cont.resume(null)
             }
-        }, 3000L)
+        }
+        timeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 3000L)
 
         cont.invokeOnCancellation {
             finished = true
@@ -202,25 +278,31 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun stopProjectionAndSelf() {
+    private fun stopProjectionAndSelf(reason: String) {
         try {
             mediaProjection?.stop()
         } catch (_: Exception) {
         }
         mediaProjection = null
         ScreenCaptureSessionHolder.activeService = null
-        ScreenCaptureSessionHolder.setActive(false)
+        ScreenCaptureSessionHolder.setActive(false, reason)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopProjectionAndSelf("Screen capture stopped when app task closed.")
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         ScreenCaptureSessionHolder.activeService = null
-        ScreenCaptureSessionHolder.setActive(false)
+        ScreenCaptureSessionHolder.setActive(false, "Screen capture service destroyed.")
         try {
             mediaProjection?.stop()
         } catch (_: Exception) {
         }
+        mediaProjection = null
         super.onDestroy()
     }
 
@@ -249,7 +331,7 @@ class ScreenCaptureService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("Humera Screen Vision Active")
-            .setContentText("Screen inspection is ready on your command. Tap Pause to stop.")
+            .setContentText("On-demand screen analysis ready. Secure windows stay protected.")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_pause, "Stop Sharing", stopIntent)

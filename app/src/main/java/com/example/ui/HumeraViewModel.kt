@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.accessibility.controller.AccessibilityController
 import com.example.accessibility.service.HumeraAccessibilityService
 import com.example.ai.gemini.HumeraAiEngine
+import com.example.ai.gemini.MalformedAiPlanException
 import com.example.automation.orchestrator.TaskOrchestrator
 import com.example.core.database.AutomationLogEntity
 import com.example.core.database.ConversationMessageEntity
@@ -123,6 +124,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val isAccessibilityConnected: StateFlow<Boolean> = HumeraAccessibilityService.isServiceConnected
     val isScreenProjectionActive: StateFlow<Boolean> = ScreenCaptureSessionHolder.isProjectionActive
     val isForegroundServiceRunning: StateFlow<Boolean> = HumeraServiceBus.isForegroundRunning
+    val isWakeStandbyActive: StateFlow<Boolean> = HumeraServiceBus.isWakeStandbyActive
 
     val taskOrchestrator = TaskOrchestrator(
         deviceControl = deviceControl,
@@ -238,7 +240,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         setAssistantState(AssistantState.LISTENING)
         _statusBanner.value = "Listening... speak naturally or say \"${settings.value.wakePhrase}\""
 
-        speechEngine.startListening(
+        speechEngine.startCommandListening(
             languageSetting = settings.value.assistantLanguage,
             onPartial = { partial ->
                 _statusBanner.value = partial
@@ -430,6 +432,12 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                     _errorBanner.value = "Gemini returned an empty response."
                     setAssistantState(AssistantState.ERROR)
                 }
+            } catch (e: MalformedAiPlanException) {
+                Log.e(TAG, "Malformed AI plan", e)
+                _streamingResponse.value = ""
+                _errorBanner.value = e.message ?: "AI returned an invalid command plan. Please rephrase."
+                _statusBanner.value = "Invalid task plan rejected."
+                setAssistantState(AssistantState.ERROR)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI request timed out", e)
                 _streamingResponse.value = ""
@@ -543,34 +551,47 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun reportVisionError(message: String) {
+        _visionError.value = message
+        setAssistantState(AssistantState.ERROR)
+    }
+
     /** Captures a screen frame via MediaProjection (if authorized) and sends to Gemini Vision. */
     fun triggerScreenAnalysis(instruction: String = "Analyze the currently visible Android screen, list key interactive controls, and summarize what is shown.") {
         viewModelScope.launch {
-            val summary = analyzeCurrentScreenSuspend(instruction)
+            val (_, summary) = analyzeCurrentScreenSuspend(instruction)
             _statusBanner.value = summary
         }
     }
 
-    private suspend fun analyzeCurrentScreenSuspend(instruction: String): String {
+    private suspend fun analyzeCurrentScreenSuspend(instruction: String): Pair<Boolean, String> {
         val service = ScreenCaptureSessionHolder.activeService
         if (service == null || !ScreenCaptureSessionHolder.isProjectionActive.value) {
-            val note = "Screen capture permission is not active. Tap Screen Vision to grant Android MediaProjection consent first."
+            val note = ScreenCaptureSessionHolder.lastTerminationReason.value
+                ?: "Screen capture permission is not active. Tap Screen Vision to grant Android MediaProjection consent first."
             _visionError.value = note
-            return note
+            return false to note
         }
         _isVisionAnalyzing.value = true
         _visionError.value = null
         setAssistantState(AssistantState.THINKING)
+        var capturedBitmap: Bitmap? = null
         return try {
-            val bitmap = service.captureSingleFrame()
-            if (bitmap == null) {
+            capturedBitmap = service.captureSingleFrame()
+            if (capturedBitmap == null) {
                 val msg = "Unable to capture screen frame. Please re-enable screen sharing."
                 _visionError.value = msg
                 setAssistantState(AssistantState.ERROR)
-                return msg
+                return false to msg
+            }
+            if (ScreenCaptureSessionHolder.isFrameLikelySecureBlackout(capturedBitmap)) {
+                val msg = "Protected or secure screen detected. Humera respects Android FLAG_SECURE and will not capture protected content."
+                _visionError.value = msg
+                setAssistantState(AssistantState.IDLE)
+                return false to msg
             }
             val hierarchy = accessibilityController.inspectCurrentScreen()
-            val result = aiEngine.analyzeImage(bitmap, instruction, hierarchy)
+            val result = aiEngine.analyzeImage(capturedBitmap, instruction, hierarchy)
             _latestVisionResult.value = result
             conversationDao.insertMessage(
                 ConversationMessageEntity(
@@ -581,7 +602,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             )
             setAssistantState(AssistantState.IDLE)
             speakIfAllowed(result.summary, "EN")
-            result.summary
+            true to result.summary
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -589,8 +610,11 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             val msg = e.localizedMessage ?: "Screen analysis failed."
             _visionError.value = msg
             setAssistantState(AssistantState.ERROR)
-            msg
+            false to msg
         } finally {
+            if (capturedBitmap != null && !capturedBitmap.isRecycled) {
+                capturedBitmap.recycle()
+            }
             _isVisionAnalyzing.value = false
         }
     }
@@ -619,9 +643,45 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                 _visionError.value = e.localizedMessage ?: "Visual analysis failed."
                 setAssistantState(AssistantState.ERROR)
             } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
                 _isVisionAnalyzing.value = false
             }
         }
+    }
+
+    fun setVoiceActivationEnabled(enabled: Boolean) {
+        if (enabled && !permissionTracker.hasMicrophonePermission()) {
+            _errorBanner.value = "Grant Microphone permission first to enable foreground wake-word standby."
+            return
+        }
+        updateSettings { it.copy(voiceActivationEnabled = enabled) }
+        if (enabled) {
+            startOrUpdateForegroundService()
+            _statusBanner.value = "Wake-word standby active for \"${settings.value.wakePhrase}\" while foreground service runs."
+        } else {
+            if (!settings.value.floatingBubbleEnabled) {
+                stopForegroundAssistantService()
+            }
+            _statusBanner.value = "Wake-word standby disabled."
+        }
+    }
+
+    private fun startOrUpdateForegroundService() {
+        val serviceIntent = Intent(appContext, HumeraForegroundService::class.java).apply {
+            action = HumeraForegroundService.ACTION_START
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appContext.startForegroundService(serviceIntent)
+        } else {
+            appContext.startService(serviceIntent)
+        }
+    }
+
+    private fun stopForegroundAssistantService() {
+        val serviceIntent = Intent(appContext, HumeraForegroundService::class.java).apply {
+            action = HumeraForegroundService.ACTION_STOP
+        }
+        appContext.startService(serviceIntent)
     }
 
     fun startScreenCaptureService(resultCode: Int, data: Intent) {
@@ -657,18 +717,13 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         updateSettings { it.copy(floatingBubbleEnabled = enabled) }
-        val serviceIntent = Intent(appContext, HumeraForegroundService::class.java).apply {
-            action = if (enabled) HumeraForegroundService.ACTION_START else HumeraForegroundService.ACTION_STOP
-        }
         if (enabled) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                appContext.startForegroundService(serviceIntent)
-            } else {
-                appContext.startService(serviceIntent)
-            }
+            startOrUpdateForegroundService()
             _statusBanner.value = "Floating Humera orb active."
         } else {
-            appContext.startService(serviceIntent)
+            if (!settings.value.voiceActivationEnabled) {
+                stopForegroundAssistantService()
+            }
             _statusBanner.value = "Floating Humera orb hidden."
         }
     }

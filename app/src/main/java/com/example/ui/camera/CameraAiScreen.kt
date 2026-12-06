@@ -90,6 +90,7 @@ fun CameraAiScreen(
     latestResult: ScreenAnalysisResult?,
     errorMessage: String?,
     onAnalyzeBitmap: (Bitmap, String) -> Unit,
+    onCaptureError: (String) -> Unit = {},
     onClose: () -> Unit
 ) {
     BackHandler { onClose() }
@@ -164,11 +165,14 @@ fun CameraAiScreen(
                 image.close()
                 if (bitmap != null) {
                     onAnalyzeBitmap(bitmap, question)
+                } else {
+                    onCaptureError("Unable to decode camera frame. Please try again.")
                 }
             }
 
             override fun onError(exception: ImageCaptureException) {
                 Log.e(TAG, "Capture failed", exception)
+                onCaptureError(exception.localizedMessage ?: "Camera photo capture failed.")
             }
         })
     }
@@ -447,7 +451,9 @@ private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
         val rotation = image.imageInfo.rotationDegrees
         if (rotation != 0) {
             val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+            val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+            if (rotated !== raw && !raw.isRecycled) raw.recycle()
+            rotated
         } else raw
     } catch (e: Exception) {
         Log.e(TAG, "Failed to decode captured image", e)

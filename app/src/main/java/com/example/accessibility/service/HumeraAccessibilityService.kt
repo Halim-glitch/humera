@@ -3,7 +3,9 @@ package com.example.accessibility.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.core.database.SensitiveDataGuard
@@ -23,6 +25,10 @@ class HumeraAccessibilityService : AccessibilityService() {
 
         private val _activePackageName = MutableStateFlow("")
         val activePackageName: StateFlow<String> = _activePackageName.asStateFlow()
+
+        private val SENSITIVE_PACKAGE_HINTS = listOf(
+            "keyguard", "biometric", "lockscreen", "credential", "authenticator"
+        )
     }
 
     override fun onServiceConnected() {
@@ -40,10 +46,42 @@ class HumeraAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        instance = null
+        _isServiceConnected.value = false
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         instance = null
         _isServiceConnected.value = false
         super.onDestroy()
+    }
+
+    fun isSensitiveNode(node: AccessibilityNodeInfo?): Boolean {
+        if (node == null) return true
+        if (node.isPassword) return true
+
+        val inputVariation = node.inputType and InputType.TYPE_MASK_VARIATION
+        val isPasswordInputType = inputVariation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            inputVariation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        if (isPasswordInputType) return true
+
+        val pkg = node.packageName?.toString().orEmpty().lowercase()
+        if (SENSITIVE_PACKAGE_HINTS.any { pkg.contains(it) }) return true
+
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString().orEmpty()
+        } else ""
+        val combinedMeta = listOf(
+            node.text?.toString().orEmpty(),
+            node.contentDescription?.toString().orEmpty(),
+            node.viewIdResourceName.orEmpty(),
+            hint
+        ).joinToString(" ")
+        return SensitiveDataGuard.containsSensitiveSecret(combinedMeta)
     }
 
     fun performSwipeGesture(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 320L): Boolean {
@@ -67,18 +105,22 @@ class HumeraAccessibilityService : AccessibilityService() {
 
     fun findNodeByQuery(query: String): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
+        if (isSensitiveNode(root)) return null
+
         val byText = root.findAccessibilityNodeInfosByText(query)
-        val safeMatch = byText.firstOrNull { !it.isPassword }
+        val safeMatch = byText.firstOrNull { !isSensitiveNode(it) && it.isVisibleToUser && it.isEnabled }
         if (safeMatch != null) return safeMatch
         return searchNodeRecursively(root, query.lowercase())
     }
 
     private fun searchNodeRecursively(node: AccessibilityNodeInfo?, queryLower: String): AccessibilityNodeInfo? {
-        if (node == null || node.isPassword) return null
+        if (node == null || isSensitiveNode(node)) return null
         val text = node.text?.toString().orEmpty().lowercase()
         val desc = node.contentDescription?.toString().orEmpty().lowercase()
         val viewId = node.viewIdResourceName.orEmpty().lowercase()
-        if (text.contains(queryLower) || desc.contains(queryLower) || viewId.contains(queryLower)) {
+        if (node.isVisibleToUser && node.isEnabled &&
+            (text.contains(queryLower) || desc.contains(queryLower) || viewId.contains(queryLower))
+        ) {
             return node
         }
         for (i in 0 until node.childCount) {
@@ -94,8 +136,8 @@ class HumeraAccessibilityService : AccessibilityService() {
     }
 
     private fun findScrollableRecursive(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (node.isScrollable) return node
+        if (node == null || isSensitiveNode(node)) return null
+        if (node.isScrollable && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             val found = findScrollableRecursive(node.getChild(i))
             if (found != null) return found
@@ -106,13 +148,15 @@ class HumeraAccessibilityService : AccessibilityService() {
     fun findEditableNode(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable && !focused.isPassword) return focused
+        if (focused != null && focused.isEditable && focused.isEnabled && !isSensitiveNode(focused)) {
+            return focused
+        }
         return findEditableRecursive(root)
     }
 
     private fun findEditableRecursive(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null || node.isPassword) return null
-        if (node.isEditable) return node
+        if (node == null || isSensitiveNode(node)) return null
+        if (node.isEditable && node.isEnabled && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             val found = findEditableRecursive(node.getChild(i))
             if (found != null) return found
@@ -121,19 +165,22 @@ class HumeraAccessibilityService : AccessibilityService() {
     }
 
     fun setTextOnNode(node: AccessibilityNodeInfo, text: String): Boolean {
-        if (node.isPassword) return false
+        if (isSensitiveNode(node) || !node.isEnabled) return false
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
-    /** Produces a privacy-filtered summary of visible accessible UI nodes (omits passwords & OTPs). */
+    /** Produces a privacy-filtered summary of visible accessible UI nodes (omits passwords, OTPs, lock screens). */
     fun buildSafeHierarchySummary(maxNodes: Int = 35): String {
         val root = rootInActiveWindow ?: return "No active accessible window."
+        val pkg = root.packageName?.toString().orEmpty()
+        if (SENSITIVE_PACKAGE_HINTS.any { pkg.lowercase().contains(it) }) {
+            return "Protected system authentication window (redacted)."
+        }
         val items = mutableListOf<String>()
         collectSafeLabels(root, items, maxNodes)
-        val pkg = root.packageName?.toString().orEmpty()
         return buildString {
             if (pkg.isNotBlank()) append("Package: $pkg\n")
             if (items.isEmpty()) {
@@ -150,13 +197,13 @@ class HumeraAccessibilityService : AccessibilityService() {
         maxNodes: Int
     ) {
         if (node == null || output.size >= maxNodes) return
-        if (node.isPassword) return
+        if (isSensitiveNode(node)) return
 
         val rawText = node.text?.toString()?.trim().orEmpty()
         val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
         val label = rawText.ifBlank { rawDesc }
 
-        if (label.isNotBlank() && !SensitiveDataGuard.containsSensitiveSecret(label)) {
+        if (label.isNotBlank()) {
             val roleTag = when {
                 node.isEditable -> "[Input]"
                 node.isClickable -> "[Button]"

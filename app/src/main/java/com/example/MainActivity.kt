@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
 
     private var launchVoiceRequested by mutableStateOf(false)
     private var openSettingsRequested by mutableStateOf(false)
+    private var wakeCommandRequested by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -123,9 +124,11 @@ class MainActivity : ComponentActivity() {
                     HumeraRootApp(
                         launchVoiceSignal = launchVoiceRequested,
                         openSettingsSignal = openSettingsRequested,
+                        wakeCommandSignal = wakeCommandRequested,
                         onConsumedSignals = {
                             launchVoiceRequested = false
                             openSettingsRequested = false
+                            wakeCommandRequested = null
                         }
                     )
                 }
@@ -145,6 +148,10 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(HumeraForegroundService.EXTRA_OPEN_SETTINGS, false) == true) {
             openSettingsRequested = true
         }
+        val wakeCmd = intent?.getStringExtra(HumeraForegroundService.EXTRA_WAKE_COMMAND)
+        if (!wakeCmd.isNullOrBlank()) {
+            wakeCommandRequested = wakeCmd
+        }
     }
 }
 
@@ -152,6 +159,7 @@ class MainActivity : ComponentActivity() {
 private fun HumeraRootApp(
     launchVoiceSignal: Boolean,
     openSettingsSignal: Boolean,
+    wakeCommandSignal: String?,
     onConsumedSignals: () -> Unit,
     vm: HumeraViewModel = viewModel()
 ) {
@@ -178,6 +186,7 @@ private fun HumeraRootApp(
     val isAccessibilityConnected by vm.isAccessibilityConnected.collectAsStateWithLifecycle()
     val isScreenProjectionActive by vm.isScreenProjectionActive.collectAsStateWithLifecycle()
     val isForegroundServiceRunning by vm.isForegroundServiceRunning.collectAsStateWithLifecycle()
+    val isWakeStandbyActive by vm.isWakeStandbyActive.collectAsStateWithLifecycle()
     val showCameraOverlay by vm.showCameraOverlay.collectAsStateWithLifecycle()
     val isVisionAnalyzing by vm.isVisionAnalyzing.collectAsStateWithLifecycle()
     val latestVisionResult by vm.latestVisionResult.collectAsStateWithLifecycle()
@@ -239,9 +248,13 @@ private fun HumeraRootApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(launchVoiceSignal, openSettingsSignal) {
+    LaunchedEffect(launchVoiceSignal, openSettingsSignal, wakeCommandSignal) {
         if (openSettingsSignal) {
             currentTab = HumeraTab.SETTINGS
+            onConsumedSignals()
+        } else if (!wakeCommandSignal.isNullOrBlank()) {
+            currentTab = HumeraTab.HOME
+            vm.submitUserCommand(wakeCommandSignal, speakReply = true)
             onConsumedSignals()
         } else if (launchVoiceSignal) {
             currentTab = HumeraTab.HOME
@@ -374,8 +387,16 @@ private fun HumeraRootApp(
                         permissions = permissions,
                         memories = memories,
                         isForegroundServiceRunning = isForegroundServiceRunning,
+                        isWakeStandbyActive = isWakeStandbyActive,
                         onUpdateSettings = { vm.updateSettings(it) },
                         onToggleFloatingBubble = { vm.setFloatingBubbleEnabled(it) },
+                        onToggleVoiceActivation = { enabled ->
+                            if (enabled && !vm.permissionTracker.hasMicrophonePermission()) {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                vm.setVoiceActivationEnabled(enabled)
+                            }
+                        },
                         onPermissionAction = { permId ->
                             when (permId) {
                                 "microphone" -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -412,6 +433,7 @@ private fun HumeraRootApp(
                 latestResult = latestVisionResult,
                 errorMessage = visionError,
                 onAnalyzeBitmap = { bmp, question -> vm.analyzeCameraBitmap(bmp, question) },
+                onCaptureError = { err -> vm.reportVisionError(err) },
                 onClose = { vm.closeCameraVision() }
             )
         }

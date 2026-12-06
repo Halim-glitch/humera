@@ -88,7 +88,6 @@ class FloatingCoreView(context: Context) : View(context) {
         val rad = Math.toRadians(phase.toDouble())
         val breathe = 1f + 0.06f * sin(rad * 2.0).toFloat()
 
-        // Luminous radial energy core
         corePaint.shader = RadialGradient(
             cx, cy, radius * breathe,
             intArrayOf(primaryColor, Color.parseColor("#CC0A1633"), Color.TRANSPARENT),
@@ -97,20 +96,17 @@ class FloatingCoreView(context: Context) : View(context) {
         )
         canvas.drawCircle(cx, cy, radius * breathe, corePaint)
 
-        // Glowing holographic outer ring
         outerRingPaint.color = primaryColor
         outerRingPaint.strokeWidth = radius * 0.09f
         outerRingPaint.alpha = if (assistantState == AssistantState.PAUSED) 110 else 235
         arcBounds.set(cx - radius * 0.82f, cy - radius * 0.82f, cx + radius * 0.82f, cy + radius * 0.82f)
         canvas.drawArc(arcBounds, phase, 220f, false, outerRingPaint)
 
-        // Counter-rotating inner orbital arc
         outerRingPaint.color = accentColor
         outerRingPaint.strokeWidth = radius * 0.07f
         arcBounds.set(cx - radius * 0.56f, cy - radius * 0.56f, cx + radius * 0.56f, cy + radius * 0.56f)
         canvas.drawArc(arcBounds, -phase * 1.4f, 150f, false, outerRingPaint)
 
-        // Orbiting energy particles
         particlePaint.color = primaryColor
         for (i in 0 until 4) {
             val angle = Math.toRadians((phase + i * 90f).toDouble())
@@ -119,7 +115,6 @@ class FloatingCoreView(context: Context) : View(context) {
             canvas.drawCircle(px, py, radius * 0.06f, particlePaint)
         }
 
-        // Center emblem (pause bars when paused, radiant dot otherwise)
         particlePaint.color = Color.WHITE
         if (assistantState == AssistantState.PAUSED) {
             val barW = radius * 0.12f
@@ -138,15 +133,22 @@ class FloatingBubbleController(
     private val onDoubleTap: () -> Unit,
     private val onLongPress: () -> Unit,
     private val onSwipeDismiss: () -> Unit,
-    private val onPositionChanged: (Int, Int) -> Unit
+    private val onPositionChanged: (Int, Int) -> Unit,
+    private val overlayPermissionCheck: () -> Boolean = { Settings.canDrawOverlays(context) }
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var bubbleView: FloatingCoreView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var pendingSingleTapRunnable: Runnable? = null
     private var edgeSnapping = true
 
-    val isShowing: Boolean get() = bubbleView != null
+    val isShowing: Boolean
+        @Synchronized get() = bubbleView != null
 
+    val currentAssistantState: AssistantState?
+        @Synchronized get() = bubbleView?.assistantState
+
+    @Synchronized
     @SuppressLint("ClickableViewAccessibility")
     fun show(
         sizeDp: Float,
@@ -157,8 +159,10 @@ class FloatingBubbleController(
         posY: Int,
         state: AssistantState
     ): Boolean {
-        if (!Settings.canDrawOverlays(context)) return false
+        if (!overlayPermissionCheck()) return false
         edgeSnapping = edgeSnap
+
+        // Guarantee only ONE overlay window can ever exist
         if (bubbleView != null) {
             updateAppearance(sizeDp, alpha, speed, edgeSnap, state)
             return true
@@ -215,46 +219,44 @@ class FloatingBubbleController(
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
                     if (abs(dx) > 12 || abs(dy) > 12) moved = true
-                    params.x = (initialX + dx).coerceIn(0, dm.widthPixels - sizePx)
-                    params.y = (initialY + dy).coerceIn(48, dm.heightPixels - sizePx)
-                    try {
-                        windowManager.updateViewLayout(view, params)
-                    } catch (_: Exception) {
-                    }
+                    params.x = (initialX + dx).coerceIn(0, (dm.widthPixels - sizePx).coerceAtLeast(0))
+                    params.y = (initialY + dy).coerceIn(48, (dm.heightPixels - sizePx).coerceAtLeast(48))
+                    safeUpdateViewLayout(view, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     val elapsed = System.currentTimeMillis() - downTime
                     if (!moved) {
                         if (elapsed >= 550L) {
+                            cancelPendingSingleTap(view)
                             onLongPress()
                         } else {
                             val now = System.currentTimeMillis()
                             if (now - lastTapTime < 320L) {
                                 lastTapTime = 0L
+                                cancelPendingSingleTap(view)
                                 onDoubleTap()
                             } else {
                                 lastTapTime = now
-                                view.postDelayed({
-                                    if (lastTapTime == now) {
+                                cancelPendingSingleTap(view)
+                                val runnable = Runnable {
+                                    if (bubbleView === view && lastTapTime == now) {
                                         onSingleTap()
                                     }
-                                }, 330L)
+                                }
+                                pendingSingleTapRunnable = runnable
+                                view.postDelayed(runnable, 330L)
                             }
                         }
                     } else {
-                        // Swipe down to bottom edge dismisses only the floating bubble
                         if (params.y > dm.heightPixels - sizePx * 2) {
                             hide()
                             onSwipeDismiss()
                         } else {
                             if (edgeSnapping) {
                                 val mid = dm.widthPixels / 2
-                                params.x = if (params.x + sizePx / 2 < mid) 16 else dm.widthPixels - sizePx - 16
-                                try {
-                                    windowManager.updateViewLayout(view, params)
-                                } catch (_: Exception) {
-                                }
+                                params.x = if (params.x + sizePx / 2 < mid) 16 else (dm.widthPixels - sizePx - 16).coerceAtLeast(16)
+                                safeUpdateViewLayout(view, params)
                             }
                             onPositionChanged(params.x, params.y)
                         }
@@ -272,10 +274,13 @@ class FloatingBubbleController(
             true
         } catch (e: Exception) {
             Log.e(TAG, "Unable to attach floating bubble", e)
+            bubbleView = null
+            layoutParams = null
             false
         }
     }
 
+    @Synchronized
     fun updateAppearance(
         sizeDp: Float,
         alpha: Float,
@@ -293,23 +298,43 @@ class FloatingBubbleController(
         view.alpha = alpha.coerceIn(0.4f, 1.0f)
         view.animationSpeedMultiplier = speed
         view.assistantState = state
-        try {
-            windowManager.updateViewLayout(view, params)
-        } catch (_: Exception) {
-        }
+        safeUpdateViewLayout(view, params)
     }
 
+    @Synchronized
     fun updateState(state: AssistantState) {
         bubbleView?.assistantState = state
     }
 
+    @Synchronized
     fun hide() {
         val view = bubbleView ?: return
+        cancelPendingSingleTap(view)
+        view.setOnTouchListener(null)
         try {
-            windowManager.removeView(view)
+            windowManager.removeViewImmediate(view)
         } catch (_: Exception) {
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
         }
         bubbleView = null
         layoutParams = null
+    }
+
+    private fun cancelPendingSingleTap(view: View) {
+        pendingSingleTapRunnable?.let { view.removeCallbacks(it) }
+        pendingSingleTapRunnable = null
+    }
+
+    private fun safeUpdateViewLayout(view: View, params: WindowManager.LayoutParams) {
+        try {
+            if (bubbleView === view) {
+                windowManager.updateViewLayout(view, params)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Overlay layout update skipped", e)
+        }
     }
 }

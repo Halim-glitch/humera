@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -38,6 +39,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.ai.gemini.HumeraModelConfig
 import com.example.core.database.MemoryItemEntity
 import com.example.domain.models.AssistantState
 import com.example.domain.models.HumeraSettings
@@ -69,6 +72,7 @@ import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PlasmaViolet
 import com.example.ui.theme.StarlightWhite
+import com.example.voice.audio.WakeWordEngine
 
 @Composable
 fun SettingsScreen(
@@ -76,8 +80,10 @@ fun SettingsScreen(
     permissions: List<PermissionStatusItem>,
     memories: List<MemoryItemEntity>,
     isForegroundServiceRunning: Boolean,
+    isWakeStandbyActive: Boolean = false,
     onUpdateSettings: ((HumeraSettings) -> HumeraSettings) -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
+    onToggleVoiceActivation: (Boolean) -> Unit = {},
     onPermissionAction: (String) -> Unit,
     onAddMemory: (String, String, String) -> Boolean,
     onDeleteMemory: (Long) -> Unit,
@@ -87,10 +93,11 @@ fun SettingsScreen(
     var newMemKey by remember { mutableStateOf("") }
     var newMemVal by remember { mutableStateOf("") }
     var preferredNameDraft by remember(settings.preferredUserName) { mutableStateOf(settings.preferredUserName) }
+    var showClearHistoryConfirm by remember { mutableStateOf(false) }
 
-    val models = listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+    val models = HumeraModelConfig.SUPPORTED_MODELS
     val responseLengths = listOf("Concise", "Balanced", "Detailed")
-    val wakePhrases = listOf("Hey Humera", "Hey Jarvis", "Okay Humera", "Humera")
+    val wakePhrases = WakeWordEngine.SUPPORTED_WAKE_PHRASES
     val languages = listOf("Auto", "English", "Hindi", "Bengali")
 
     LazyColumn(
@@ -314,7 +321,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
-                    onClick = onClearConversations,
+                    onClick = { showClearHistoryConfirm = true },
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -327,6 +334,17 @@ fun SettingsScreen(
         item {
             HumeraGlassCard {
                 Text("VOICE & WAKE PHRASE", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+                Spacer(Modifier.height(6.dp))
+                SettingToggleRow(
+                    title = "Foreground Wake-Word Standby",
+                    subtitle = if (isWakeStandbyActive) {
+                        "Listening for \"${settings.wakePhrase}\" via active foreground service (stops if force-stopped by Android)"
+                    } else {
+                        "Requires Microphone permission; runs only while Humera's foreground service is active"
+                    },
+                    checked = settings.voiceActivationEnabled,
+                    onCheckedChange = onToggleVoiceActivation
+                )
                 Spacer(Modifier.height(8.dp))
                 Text("WAKE PHRASE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
@@ -571,6 +589,31 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showClearHistoryConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryConfirm = false },
+            containerColor = DeepGlassSurface,
+            titleContentColor = StarlightWhite,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = { Text("Clear Conversation History?") },
+            text = { Text("All locally saved Humera messages will be permanently removed.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearHistoryConfirm = false
+                        onClearConversations()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AlertCrimson, contentColor = StarlightWhite)
+                ) {
+                    Text("Clear All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryConfirm = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

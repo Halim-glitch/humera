@@ -19,7 +19,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "HumeraVoice"
 
@@ -31,9 +34,35 @@ enum class VoiceControlCommand {
     WAKE_UP
 }
 
+enum class ListeningMode {
+    IDLE,
+    WAKE_WORD_STANDBY,
+    COMMAND_CAPTURE
+}
+
+data class WakeDetectionResult(
+    val detected: Boolean,
+    val matchedPhrase: String = "",
+    val trailingCommand: String = ""
+)
+
 class WakeWordEngine {
+
+    companion object {
+        val SUPPORTED_WAKE_PHRASES = listOf(
+            "Hey Humera",
+            "Hey Jarvis",
+            "Okay Jarvis",
+            "Okay Humera",
+            "Humera"
+        )
+    }
+
+    private val lastTriggerTimestampMs = AtomicLong(0L)
+    private val debounceWindowMs = 1200L
+
     fun detectControlCommand(transcript: String): VoiceControlCommand? {
-        val norm = transcript.trim().lowercase()
+        val norm = normalize(transcript)
         return when {
             norm.contains("stop listening") || norm.contains("sunna band") -> VoiceControlCommand.STOP_LISTENING
             norm.contains("be quiet") || norm.contains("chup raho") || norm.contains("shant") -> VoiceControlCommand.BE_QUIET
@@ -44,74 +73,226 @@ class WakeWordEngine {
         }
     }
 
-    fun matchesWakePhrase(transcript: String, configuredPhrase: String, sensitivity: Float): Boolean {
-        val normText = transcript.trim().lowercase()
-        val normPhrase = configuredPhrase.trim().lowercase()
-        if (normText.isEmpty() || normPhrase.isEmpty()) return false
-        if (normText.contains(normPhrase)) return true
-
-        // Allow slight phonetic flexibility when sensitivity is high
-        if (sensitivity >= 0.7f) {
-            val wakeAliases = when {
-                normPhrase.contains("humera") -> listOf("humera", "homera", "hey mera", "umera")
-                normPhrase.contains("jarvis") -> listOf("jarvis", "hey jarvis", "ok jarvis")
-                else -> listOf(normPhrase)
-            }
-            return wakeAliases.any { normText.contains(it) }
+    /**
+     * Evaluates whether a transcript contains the configured wake phrase with configurable sensitivity
+     * and debounce protection against duplicate/false activations.
+     */
+    fun evaluateWakePhrase(
+        transcript: String,
+        configuredPhrase: String,
+        sensitivity: Float,
+        nowMs: Long = System.currentTimeMillis(),
+        applyDebounce: Boolean = true
+    ): WakeDetectionResult {
+        val normText = normalize(transcript)
+        val normPhrase = normalize(configuredPhrase)
+        if (normText.isEmpty() || normPhrase.isEmpty()) {
+            return WakeDetectionResult(false)
         }
-        return false
+
+        if (applyDebounce) {
+            val prev = lastTriggerTimestampMs.get()
+            if (prev > 0L && (nowMs - prev) < debounceWindowMs) {
+                return WakeDetectionResult(false)
+            }
+        }
+
+        val candidates = buildCandidatePhrases(normPhrase, sensitivity)
+        val matched = candidates.firstOrNull { candidate ->
+            matchesAsPhrase(normText, candidate)
+        } ?: return WakeDetectionResult(false)
+
+        if (applyDebounce) {
+            lastTriggerTimestampMs.set(nowMs)
+        }
+
+        val trailing = extractTrailingCommand(transcript, matched)
+        return WakeDetectionResult(
+            detected = true,
+            matchedPhrase = matched,
+            trailingCommand = trailing
+        )
+    }
+
+    fun matchesWakePhrase(transcript: String, configuredPhrase: String, sensitivity: Float): Boolean {
+        return evaluateWakePhrase(
+            transcript = transcript,
+            configuredPhrase = configuredPhrase,
+            sensitivity = sensitivity,
+            applyDebounce = false
+        ).detected
     }
 
     fun stripWakePhrase(transcript: String, configuredPhrase: String): String {
-        val regex = Regex("(?i)\\b${Regex.escape(configuredPhrase)}\\b[,\\s]*")
-        return transcript.replace(regex, "").trim()
+        val candidates = buildCandidatePhrases(normalize(configuredPhrase), sensitivity = 0.8f)
+        var result = transcript.trim()
+        for (candidate in candidates) {
+            val regex = Regex("(?i)^\\s*${Regex.escape(candidate)}\\b[,:\\s]*")
+            val stripped = result.replace(regex, "").trim()
+            if (stripped != result) {
+                result = stripped
+                break
+            }
+        }
+        return result
+    }
+
+    fun resetDebounce() {
+        lastTriggerTimestampMs.set(0L)
+    }
+
+    private fun buildCandidatePhrases(normPhrase: String, sensitivity: Float): List<String> {
+        val base = mutableListOf(normPhrase)
+        if (normPhrase.contains("okay ")) {
+            base.add(normPhrase.replace("okay ", "ok "))
+        } else if (normPhrase.contains("ok ")) {
+            base.add(normPhrase.replace("ok ", "okay "))
+        }
+
+        if (sensitivity >= 0.65f) {
+            when {
+                normPhrase.contains("humera") -> base.addAll(
+                    listOf("hey humera", "okay humera", "ok humera", "humera", "homera", "umera")
+                )
+                normPhrase.contains("jarvis") -> base.addAll(
+                    listOf("hey jarvis", "okay jarvis", "ok jarvis", "jarvis", "hey jarvish")
+                )
+            }
+        }
+        // Longer phrases first so "hey jarvis" matches before "jarvis"
+        return base.distinct().sortedByDescending { it.length }
+    }
+
+    private fun matchesAsPhrase(normText: String, phrase: String): Boolean {
+        val boundaryRegex = Regex("(^|\\s)${Regex.escape(phrase)}(\\s|$)")
+        return boundaryRegex.containsMatchIn(normText)
+    }
+
+    private fun extractTrailingCommand(raw: String, matchedLower: String): String {
+        val idx = raw.lowercase().indexOf(matchedLower)
+        if (idx < 0) return ""
+        return raw.substring(idx + matchedLower.length).trim().trimStart(',', ':', '-', ' ')
+    }
+
+    private fun normalize(text: String): String {
+        return text.lowercase()
+            .replace(Regex("[^a-z0-9\\u0900-\\u097F\\u0980-\\u09FF\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 }
 
-class HumeraSpeechEngine(private val context: Context) {
+interface SpeechSessionController {
+    val isListening: StateFlow<Boolean>
+    val listeningMode: StateFlow<ListeningMode>
+    val partialText: StateFlow<String>
+    val audioLevel: StateFlow<Float>
+    fun stopListening()
+}
+
+class HumeraSpeechEngine(private val context: Context) : SpeechSessionController {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
+    private val sessionActive = AtomicBoolean(false)
+    private val sessionToken = AtomicLong(0L)
+    private val consecutiveErrors = AtomicInteger(0)
+    private var pendingRetryRunnable: Runnable? = null
 
     private val _isListening = MutableStateFlow(false)
-    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+    override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _listeningMode = MutableStateFlow(ListeningMode.IDLE)
+    override val listeningMode: StateFlow<ListeningMode> = _listeningMode.asStateFlow()
 
     private val _partialText = MutableStateFlow("")
-    val partialText: StateFlow<String> = _partialText.asStateFlow()
+    override val partialText: StateFlow<String> = _partialText.asStateFlow()
 
     private val _audioLevel = MutableStateFlow(0f)
-    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+    override val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
 
     fun isRecognitionAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    fun startListening(
+    /**
+     * Starts active command recognition. Enforces single active microphone session;
+     * stops any previous standby or duplicate session cleanly first.
+     */
+    fun startCommandListening(
         languageSetting: String,
         onPartial: (String) -> Unit,
         onFinalResult: (String) -> Unit,
         onError: (String) -> Unit
     ) {
+        startSessionInternal(
+            mode = ListeningMode.COMMAND_CAPTURE,
+            languageSetting = languageSetting,
+            onPartial = onPartial,
+            onFinalResult = onFinalResult,
+            onError = onError
+        )
+    }
+
+    /**
+     * Starts foreground-eligible wake-word standby listening (distinct from full command capture).
+     * Automatically recovers with bounded backoff on transient timeout/no-match errors while active.
+     */
+    fun startWakeStandby(
+        languageSetting: String,
+        onHeardTranscript: (String) -> Unit,
+        onFatalError: (String) -> Unit
+    ) {
+        startSessionInternal(
+            mode = ListeningMode.WAKE_WORD_STANDBY,
+            languageSetting = languageSetting,
+            onPartial = onHeardTranscript,
+            onFinalResult = onHeardTranscript,
+            onError = onFatalError
+        )
+    }
+
+    private fun startSessionInternal(
+        mode: ListeningMode,
+        languageSetting: String,
+        onPartial: (String) -> Unit,
+        onFinalResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val myToken = sessionToken.incrementAndGet()
         mainHandler.post {
+            cancelPendingRetryInternal()
+
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                sessionActive.set(false)
                 _isListening.value = false
+                _listeningMode.value = ListeningMode.IDLE
                 onError("Android Speech Recognition service is not available on this device.")
                 return@post
             }
+
+            // Guarantee single microphone session by tearing down any existing recognizer first
+            destroyRecognizerInternal()
+            sessionActive.set(true)
+            _listeningMode.value = mode
+            _partialText.value = ""
+
             try {
-                destroyRecognizerInternal()
                 val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
                 speechRecognizer = recognizer
 
                 recognizer.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
+                        if (sessionToken.get() != myToken) return
+                        consecutiveErrors.set(0)
                         _isListening.value = true
-                        _partialText.value = ""
                     }
 
                     override fun onBeginningOfSpeech() {
+                        if (sessionToken.get() != myToken) return
                         _isListening.value = true
                     }
 
                     override fun onRmsChanged(rmsdB: Float) {
+                        if (sessionToken.get() != myToken) return
                         val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                         _audioLevel.value = normalized
                     }
@@ -119,41 +300,64 @@ class HumeraSpeechEngine(private val context: Context) {
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                     override fun onEndOfSpeech() {
+                        if (sessionToken.get() != myToken) return
                         _isListening.value = false
                         _audioLevel.value = 0f
                     }
 
                     override fun onError(error: Int) {
+                        if (sessionToken.get() != myToken) return
                         _isListening.value = false
                         _audioLevel.value = 0f
-                        val message = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition."
-                            SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected. Tap the core to try again."
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening timed out due to silence."
-                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy."
-                            else -> "Speech recognition error ($error)."
+
+                        if (error == SpeechRecognizer.ERROR_CLIENT) return
+
+                        val isTransient = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+
+                        if (mode == ListeningMode.WAKE_WORD_STANDBY && isTransient && sessionActive.get()) {
+                            val attempt = consecutiveErrors.incrementAndGet()
+                            val backoffMs = (450L * attempt).coerceAtMost(3500L)
+                            scheduleStandbyRestart(myToken, backoffMs, languageSetting, onFinalResult, onError)
+                            return
                         }
-                        if (error != SpeechRecognizer.ERROR_CLIENT) {
-                            onError(message)
-                        }
+
+                        sessionActive.set(false)
+                        _listeningMode.value = ListeningMode.IDLE
+                        val message = mapSpeechError(error)
+                        onError(message)
                     }
 
                     override fun onResults(results: Bundle?) {
+                        if (sessionToken.get() != myToken) return
                         _isListening.value = false
                         _audioLevel.value = 0f
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val best = matches?.firstOrNull().orEmpty().trim()
                         _partialText.value = best
-                        if (best.isNotEmpty()) {
-                            onFinalResult(best)
+
+                        if (mode == ListeningMode.WAKE_WORD_STANDBY) {
+                            if (best.isNotEmpty()) {
+                                onFinalResult(best)
+                            }
+                            // Only restart standby if token wasn't changed by wake activation
+                            if (sessionToken.get() == myToken && sessionActive.get()) {
+                                scheduleStandbyRestart(myToken, 350L, languageSetting, onFinalResult, onError)
+                            }
                         } else {
-                            onError("Could not understand speech.")
+                            sessionActive.set(false)
+                            _listeningMode.value = ListeningMode.IDLE
+                            if (best.isNotEmpty()) {
+                                onFinalResult(best)
+                            } else {
+                                onError("Could not understand speech. Tap the core to try again.")
+                            }
                         }
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
+                        if (sessionToken.get() != myToken) return
                         val partial = partialResults
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
@@ -171,8 +375,14 @@ class HumeraSpeechEngine(private val context: Context) {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        if (mode == ListeningMode.WAKE_WORD_STANDBY) 1100L else 1800L
+                    )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        if (mode == ListeningMode.WAKE_WORD_STANDBY) 800L else 1200L
+                    )
                     val localeTag = when (languageSetting) {
                         "Hindi" -> "hi-IN"
                         "Bengali" -> "bn-IN"
@@ -184,27 +394,67 @@ class HumeraSpeechEngine(private val context: Context) {
                 recognizer.startListening(intent)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start SpeechRecognizer", e)
+                sessionActive.set(false)
                 _isListening.value = false
+                _listeningMode.value = ListeningMode.IDLE
                 onError(e.localizedMessage ?: "Failed to start voice listening.")
             }
         }
     }
 
-    fun stopListening() {
-        mainHandler.post {
-            _isListening.value = false
-            _audioLevel.value = 0f
-            try {
-                speechRecognizer?.stopListening()
-                speechRecognizer?.cancel()
-            } catch (e: Exception) {
-                Log.w(TAG, "Error stopping SpeechRecognizer", e)
+    private fun scheduleStandbyRestart(
+        expectedToken: Long,
+        delayMs: Long,
+        languageSetting: String,
+        onHeardTranscript: (String) -> Unit,
+        onFatalError: (String) -> Unit
+    ) {
+        cancelPendingRetryInternal()
+        val runnable = Runnable {
+            if (sessionToken.get() == expectedToken && sessionActive.get()) {
+                startSessionInternal(
+                    mode = ListeningMode.WAKE_WORD_STANDBY,
+                    languageSetting = languageSetting,
+                    onPartial = onHeardTranscript,
+                    onFinalResult = onHeardTranscript,
+                    onError = onFatalError
+                )
             }
+        }
+        pendingRetryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun cancelPendingRetryInternal() {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRetryRunnable = null
+    }
+
+    private fun mapSpeechError(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition."
+        SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected. Tap the core to try again."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening timed out due to silence."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy. Try again shortly."
+        else -> "Speech recognition error ($error)."
+    }
+
+    override fun stopListening() {
+        sessionToken.incrementAndGet()
+        sessionActive.set(false)
+        mainHandler.post {
+            cancelPendingRetryInternal()
+            _isListening.value = false
+            _listeningMode.value = ListeningMode.IDLE
+            _audioLevel.value = 0f
+            destroyRecognizerInternal()
         }
     }
 
     private fun destroyRecognizerInternal() {
         try {
+            speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         } catch (_: Exception) {
         }
@@ -212,24 +462,38 @@ class HumeraSpeechEngine(private val context: Context) {
     }
 
     fun release() {
-        mainHandler.post {
-            _isListening.value = false
-            _audioLevel.value = 0f
-            destroyRecognizerInternal()
-        }
+        stopListening()
     }
 }
 
-class HumeraTtsEngine(private val context: Context) {
+interface TtsPlaybackController {
+    val isSpeaking: StateFlow<Boolean>
+    val currentSessionId: Long
+    fun speak(text: String, languageCode: String, speed: Float, volume: Float, flushExisting: Boolean = true): Long
+    fun interruptImmediately(): Long
+}
+
+class HumeraTtsEngine(private val context: Context) : TtsPlaybackController {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var tts: TextToSpeech? = null
+    @Volatile
     private var isReady = false
     private val sessionCounter = AtomicLong(0L)
+    private val activeUtteranceId = AtomicReference<String?>(null)
     private var focusRequest: AudioFocusRequest? = null
 
     private val _isSpeaking = MutableStateFlow(false)
-    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+    override val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    override val currentSessionId: Long
+        get() = sessionCounter.get()
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            interruptImmediately()
+        }
+    }
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
@@ -237,23 +501,38 @@ class HumeraTtsEngine(private val context: Context) {
             if (isReady) {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        _isSpeaking.value = true
+                        if (utteranceId != null && utteranceId == activeUtteranceId.get()) {
+                            _isSpeaking.value = true
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        _isSpeaking.value = false
-                        abandonAudioFocus()
+                        if (utteranceId != null && activeUtteranceId.compareAndSet(utteranceId, null)) {
+                            _isSpeaking.value = false
+                            abandonAudioFocus()
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        _isSpeaking.value = false
-                        abandonAudioFocus()
+                        if (utteranceId != null && activeUtteranceId.compareAndSet(utteranceId, null)) {
+                            _isSpeaking.value = false
+                            abandonAudioFocus()
+                        }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        _isSpeaking.value = false
-                        abandonAudioFocus()
+                        if (utteranceId != null && activeUtteranceId.compareAndSet(utteranceId, null)) {
+                            _isSpeaking.value = false
+                            abandonAudioFocus()
+                        }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId != null && activeUtteranceId.compareAndSet(utteranceId, null)) {
+                            _isSpeaking.value = false
+                            abandonAudioFocus()
+                        }
                     }
                 })
             } else {
@@ -262,51 +541,57 @@ class HumeraTtsEngine(private val context: Context) {
         }
     }
 
-    fun speak(
+    override fun speak(
         text: String,
-        languageCode: String = "EN",
-        speed: Float = 1.05f,
-        volume: Float = 0.9f,
-        flushExisting: Boolean = true
-    ) {
+        languageCode: String,
+        speed: Float,
+        volume: Float,
+        flushExisting: Boolean
+    ): Long {
         val cleanText = text.replace(Regex("[*_`#]"), "").trim()
-        if (!isReady || cleanText.isBlank()) return
-
-        val engine = tts ?: return
         val sessionId = sessionCounter.incrementAndGet()
+        if (!isReady || cleanText.isBlank()) return sessionId
 
+        val engine = tts ?: return sessionId
         val targetLocale = when (languageCode.uppercase()) {
-            "HI" -> Locale("hi", "IN")
-            "BN" -> Locale("bn", "IN")
+            "HI" -> Locale.forLanguageTag("hi-IN")
+            "BN" -> Locale.forLanguageTag("bn-IN")
             else -> Locale.US
         }
         val langResult = engine.isLanguageAvailable(targetLocale)
-        if (langResult >= TextToSpeech.LANG_AVAILABLE) {
-            engine.language = targetLocale
-        } else {
-            engine.language = Locale.US
-        }
+        engine.language = if (langResult >= TextToSpeech.LANG_AVAILABLE) targetLocale else Locale.US
         engine.setSpeechRate(speed.coerceIn(0.6f, 1.8f))
         engine.setPitch(1.0f)
 
+        val utteranceId = "humera_tts_$sessionId"
+        activeUtteranceId.set(utteranceId)
         requestAudioFocus()
+
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.1f, 1.0f))
         }
         val queueMode = if (flushExisting) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         _isSpeaking.value = true
-        engine.speak(cleanText, queueMode, params, "humera_tts_$sessionId")
+        val res = engine.speak(cleanText, queueMode, params, utteranceId)
+        if (res != TextToSpeech.SUCCESS) {
+            activeUtteranceId.compareAndSet(utteranceId, null)
+            _isSpeaking.value = false
+            abandonAudioFocus()
+        }
+        return sessionId
     }
 
-    /** Immediately interrupts active speech for barge-in or stop commands. */
-    fun interruptImmediately() {
-        sessionCounter.incrementAndGet()
+    /** Immediately cancels active speech and invalidates stale callbacks for barge-in. */
+    override fun interruptImmediately(): Long {
+        val nextSession = sessionCounter.incrementAndGet()
+        activeUtteranceId.set(null)
         try {
             tts?.stop()
         } catch (_: Exception) {
         }
         _isSpeaking.value = false
         abandonAudioFocus()
+        return nextSession
     }
 
     private fun requestAudioFocus() {
@@ -318,15 +603,26 @@ class HumeraTtsEngine(private val context: Context) {
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                .setOnAudioFocusChangeListener(audioFocusListener)
                 .build()
             focusRequest = req
             audioManager.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            )
         }
     }
 
     private fun abandonAudioFocus() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(audioFocusListener)
         }
     }
 
