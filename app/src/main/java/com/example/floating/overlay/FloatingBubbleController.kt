@@ -77,6 +77,7 @@ class FloatingCoreView(context: Context) : View(context) {
 
         val (primaryColor, accentColor) = when (assistantState) {
             AssistantState.IDLE -> Color.parseColor("#00E5FF") to Color.parseColor("#2979FF")
+            AssistantState.CONNECTING -> Color.parseColor("#FFD166") to Color.parseColor("#00E5FF")
             AssistantState.LISTENING -> Color.parseColor("#00F5B8") to Color.parseColor("#00E5FF")
             AssistantState.THINKING -> Color.parseColor("#9D4EDD") to Color.parseColor("#00E5FF")
             AssistantState.EXECUTING -> Color.parseColor("#2979FF") to Color.parseColor("#00F5B8")

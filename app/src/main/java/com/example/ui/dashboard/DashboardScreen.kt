@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Person
@@ -50,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.provider.AiProviderType
 import com.example.core.database.ConversationMessageEntity
 import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
@@ -61,6 +63,7 @@ import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.VoiceWaveformVisualizer
 import com.example.ui.theme.AbyssalNavy
 import com.example.ui.theme.AlertCrimson
+import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.DeepGlassSurface
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.GlassBorderCyan
@@ -70,7 +73,9 @@ import com.example.ui.theme.MutedSlate
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PlasmaViolet
+import com.example.ui.theme.SolarGold
 import com.example.ui.theme.StarlightWhite
+import com.example.ui.theme.WarmGoldBorder
 
 @Composable
 fun DashboardScreen(
@@ -84,6 +89,8 @@ fun DashboardScreen(
     settings: HumeraSettings,
     hasMicPermission: Boolean,
     isScreenProjectionActive: Boolean,
+    isWakeStandbyActive: Boolean = false,
+    healthyKeyCount: Int = 0,
     recentMessages: List<ConversationMessageEntity>,
     taskState: TaskExecutionState,
     onTapCore: () -> Unit,
@@ -98,6 +105,7 @@ fun DashboardScreen(
 ) {
     var inputText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
+    val activeProvider = AiProviderType.fromId(settings.selectedProvider)
 
     val quickCommands = remember {
         listOf(
@@ -142,14 +150,37 @@ fun DashboardScreen(
                     )
                 }
                 Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     StatusPillBadge(
-                        label = if (telemetry.isOnline) "ONLINE • ${telemetry.networkStatus.uppercase()}" else "OFFLINE",
-                        dotColor = if (telemetry.isOnline) HoloMint else AlertCrimson
+                        label = when {
+                            settings.localOnlyMode -> "LOCAL ONLY"
+                            telemetry.isOnline -> "ONLINE • ${telemetry.networkStatus.uppercase()}"
+                            else -> "OFFLINE"
+                        },
+                        dotColor = when {
+                            settings.localOnlyMode -> SolarGold
+                            telemetry.isOnline -> HoloMint
+                            else -> AlertCrimson
+                        }
                     )
                     StatusPillBadge(
-                        label = if (hasMicPermission && settings.microphoneAllowed) "MIC READY" else "MIC OFF",
-                        dotColor = if (hasMicPermission && settings.microphoneAllowed) NeonCyan else MutedSlate
+                        label = "${activeProvider.displayName.uppercase()} • ${settings.selectedModel}",
+                        dotColor = if (healthyKeyCount > 0) SolarGold else AmberWarning
+                    )
+                    StatusPillBadge(
+                        label = when {
+                            isWakeStandbyActive -> "WAKE MIC ACTIVE"
+                            hasMicPermission && settings.microphoneAllowed -> "MIC READY"
+                            else -> "MIC OFF"
+                        },
+                        dotColor = when {
+                            isWakeStandbyActive -> HoloMint
+                            hasMicPermission && settings.microphoneAllowed -> NeonCyan
+                            else -> MutedSlate
+                        }
                     )
                 }
             }
@@ -208,6 +239,29 @@ fun DashboardScreen(
                     IconButton(onClick = onDismissError, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Default.Close, contentDescription = "Dismiss error", tint = AlertCrimson)
                     }
+                }
+            }
+
+            if (healthyKeyCount == 0 && !settings.localOnlyMode && telemetry.isOnline) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(SolarGold.copy(alpha = 0.12f))
+                        .border(1.dp, WarmGoldBorder, RoundedCornerShape(14.dp))
+                        .clickable { onOpenSettings() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("dashboard_add_key_banner"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = null, tint = SolarGold, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Add a ${activeProvider.displayName} API key in Settings for cloud AI, or use Offline commands right now.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StarlightWhite,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
 

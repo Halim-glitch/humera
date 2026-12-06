@@ -4,6 +4,7 @@ import android.graphics.drawable.Drawable
 
 enum class AssistantState {
     IDLE,
+    CONNECTING,
     LISTENING,
     THINKING,
     EXECUTING,
@@ -50,15 +51,19 @@ data class PlannedAction(
     val label: String = "",
     val dependsOn: List<String> = emptyList(),
     val risk: ActionRisk = ActionRisk.LOW,
+    val permissionRequired: String = "none",
     val status: StepExecutionStatus = StepExecutionStatus.PENDING,
-    val resultNote: String = ""
+    val verified: Boolean = false,
+    val resultNote: String = "",
+    val errorMessage: String = ""
 )
 
 data class TaskPlan(
     val taskId: String,
     val intent: String,
     val summary: String,
-    val actions: List<PlannedAction>
+    val actions: List<PlannedAction>,
+    val clarificationQuestion: String = ""
 )
 
 data class TaskExecutionState(
@@ -99,8 +104,10 @@ data class DeviceTelemetry(
     val availableStorageGb: Double = 0.0,
     val totalStorageGb: Double = 0.0,
     val mediaVolumePercent: Int = 50,
+    val screenBrightnessPercent: Int = 50,
     val isFlashlightOn: Boolean = false,
-    val isDeviceLocked: Boolean = false
+    val isDeviceLocked: Boolean = false,
+    val deviceModelLabel: String = ""
 )
 
 data class InstalledAppInfo(
@@ -121,19 +128,25 @@ data class ActiveNotificationItem(
 )
 
 data class HumeraSettings(
-    // AI Settings
-    val selectedModel: String = "gemini-4-hydrogen",
+    // AI Provider & Model Settings (Strictly Direct REST / Multi-Provider — No Firebase)
+    val selectedProvider: String = "GEMINI", // GEMINI, GROQ, OPENAI_COMPATIBLE
+    val selectedModel: String = "gemini-2.5-flash",
+    val customProviderBaseUrl: String = "",
     val creativity: Float = 0.7f,
+    val maxOutputTokens: Int = 2048,
     val responseLength: String = "Balanced", // Concise, Balanced, Detailed
+    val personalityPreset: String = "Jarvis Precision", // Jarvis Precision, Warm Companion, Ultra-Concise, Custom
+    val customSystemPrompt: String = "",
     val memoryEnabled: Boolean = true,
 
-    // Voice Settings
+    // Voice & Offline Wake-Word Settings
     val wakePhrase: String = "Hey Humera",
     val wakeSensitivity: Float = 0.7f,
     val assistantLanguage: String = "Auto", // Auto, English, Hindi, Bengali
     val speakingSpeed: Float = 1.05f,
     val speakingVolume: Float = 0.9f,
     val voiceActivationEnabled: Boolean = false,
+    val continuousConversationEnabled: Boolean = false,
     val noiseSuppressionEnabled: Boolean = true,
     val interruptModeEnabled: Boolean = true,
 
@@ -154,11 +167,12 @@ data class HumeraSettings(
     val retryCount: Int = 1,
     val confirmSensitiveActions: Boolean = true,
 
-    // Privacy Settings
+    // Privacy & Retention Settings
     val localOnlyMode: Boolean = false,
     val screenSharingEnabled: Boolean = false,
     val microphoneAllowed: Boolean = true,
     val cameraAllowed: Boolean = true,
     val personalizationEnabled: Boolean = true,
-    val preferredUserName: String = ""
+    val preferredUserName: String = "",
+    val dataRetentionDays: Int = 30 // 7, 30, 90, 0 (Forever)
 )

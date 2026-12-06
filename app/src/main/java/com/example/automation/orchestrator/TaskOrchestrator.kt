@@ -86,6 +86,15 @@ class AndroidActionExecutorGateway(
                     ActionExecutionOutcome(false, verified = false, note = "App \"${action.target}\" not found among installed launchable apps.")
                 }
             }
+            "search_installed_apps" -> {
+                val matches = appManager.searchInstalledApps(action.target.ifBlank { action.value }, installedApps, aliases)
+                if (matches.isNotEmpty()) {
+                    val names = matches.take(6).joinToString(", ") { it.appName }
+                    ActionExecutionOutcome(true, verified = true, note = "Found ${matches.size} app(s): $names.")
+                } else {
+                    ActionExecutionOutcome(false, verified = false, note = "No installed launchable apps matched \"${action.target}\".")
+                }
+            }
             "search_web" -> {
                 val q = action.target.ifBlank { action.value }
                 val note = deviceControl.openWebSearch(q)
@@ -103,6 +112,12 @@ class AndroidActionExecutorGateway(
                     verified = verified,
                     note = if (verified) "$note (verified at $actual%)" else "Volume request sent, current level is $actual%."
                 )
+            }
+            "set_brightness" -> {
+                val digits = (action.value.ifBlank { action.target }).filter { it.isDigit() }
+                val pct = digits.toIntOrNull()?.coerceIn(5, 100) ?: 60
+                val (ok, note) = deviceControl.setScreenBrightnessIfPermitted(pct)
+                ActionExecutionOutcome(ok, verified = ok, note = note)
             }
             "toggle_flashlight" -> {
                 val desired = when (action.value.lowercase()) {
@@ -138,6 +153,14 @@ class AndroidActionExecutorGateway(
                 val ok = deviceControl.openLocationSettings()
                 ActionExecutionOutcome(ok, ok, if (ok) "Opened Location settings." else "Unable to open Location settings.")
             }
+            "open_app_settings" -> {
+                val ok = deviceControl.openAllAppsSettings()
+                ActionExecutionOutcome(ok, ok, if (ok) "Opened Application settings." else "Unable to open Application settings.")
+            }
+            "open_notification_settings" -> {
+                val ok = deviceControl.openAppNotificationSettings()
+                ActionExecutionOutcome(ok, ok, if (ok) "Opened Notification settings." else "Unable to open Notification settings.")
+            }
             "media_play_pause" -> {
                 val note = deviceControl.controlMediaPlayback(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
                 val ok = !note.startsWith("Media control unavailable")
@@ -145,6 +168,11 @@ class AndroidActionExecutorGateway(
             }
             "media_next" -> {
                 val note = deviceControl.controlMediaPlayback(KeyEvent.KEYCODE_MEDIA_NEXT)
+                val ok = !note.startsWith("Media control unavailable")
+                ActionExecutionOutcome(ok, ok, note)
+            }
+            "media_previous" -> {
+                val note = deviceControl.controlMediaPlayback(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
                 val ok = !note.startsWith("Media control unavailable")
                 ActionExecutionOutcome(ok, ok, note)
             }
@@ -157,16 +185,32 @@ class AndroidActionExecutorGateway(
                 val t = deviceControl.refreshTelemetry()
                 ActionExecutionOutcome(true, true, String.format("%.1f GB free of %.1f GB.", t.availableStorageGb, t.totalStorageGb))
             }
+            "device_info" -> {
+                ActionExecutionOutcome(true, true, deviceControl.getDeviceInfoSummary())
+            }
             "scroll_down" -> accessibilityController.scrollDown().toOutcome()
             "scroll_up" -> accessibilityController.scrollUp().toOutcome()
             "swipe_left" -> accessibilityController.swipeLeft().toOutcome()
             "swipe_right" -> accessibilityController.swipeRight().toOutcome()
+            "swipe_up" -> accessibilityController.swipeUp().toOutcome()
+            "swipe_down" -> accessibilityController.swipeDown().toOutcome()
             "press_back" -> accessibilityController.pressBack().toOutcome()
             "go_home" -> accessibilityController.navigateHome().toOutcome()
+            "open_recents" -> accessibilityController.openRecents().toOutcome()
             "open_notifications" -> accessibilityController.openNotifications().toOutcome()
             "open_quick_settings" -> accessibilityController.openQuickSettings().toOutcome()
             "click_element" -> accessibilityController.clickElementWithRetry(action.target).toOutcome()
+            "long_press_element" -> accessibilityController.longClickElementWithRetry(action.target).toOutcome()
             "type_text" -> accessibilityController.typeTextWithRetry(action.value.ifBlank { action.target }).toOutcome()
+            "inspect_screen_elements" -> {
+                if (!accessibilityController.isConnected()) {
+                    ActionExecutionOutcome(false, false, "Accessibility Service is disabled. Enable it to inspect visible screen elements.")
+                } else {
+                    val tree = accessibilityController.inspectCurrentScreen()
+                    val ok = tree.isNotBlank() && !tree.startsWith("No active")
+                    ActionExecutionOutcome(ok, ok, tree.take(260))
+                }
+            }
             "analyze_screen" -> {
                 val (ok, note) = onAnalyzeScreenRequested(action.target.ifBlank { "Describe the current visible screen." })
                 ActionExecutionOutcome(ok, ok, note)
@@ -180,6 +224,10 @@ class AndroidActionExecutorGateway(
                 val note = deviceControl.openDialerWithNumber(action.target)
                 val ok = !note.startsWith("Could not")
                 ActionExecutionOutcome(ok, ok, note)
+            }
+            "ask_clarification" -> {
+                val q = action.value.ifBlank { action.target.ifBlank { "Could you clarify which option you want?" } }
+                ActionExecutionOutcome(true, true, q)
             }
             else -> ActionExecutionOutcome(false, false, "Unsupported action type: ${action.type}")
         }
@@ -217,9 +265,11 @@ class TaskOrchestrator(
         val UI_DEPENDENT_TYPES: Set<String> = setOf(
             "open_app", "search_web", "open_camera", "open_wifi_settings",
             "open_bluetooth_settings", "open_display_settings", "open_sound_settings",
-            "open_location_settings", "scroll_down", "scroll_up", "swipe_left", "swipe_right",
-            "press_back", "go_home", "open_notifications", "open_quick_settings",
-            "click_element", "type_text", "analyze_screen", "send_message_draft", "make_call_confirm"
+            "open_location_settings", "open_app_settings", "open_notification_settings",
+            "scroll_down", "scroll_up", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
+            "press_back", "go_home", "open_recents", "open_notifications", "open_quick_settings",
+            "click_element", "long_press_element", "type_text", "inspect_screen_elements",
+            "analyze_screen", "send_message_draft", "make_call_confirm"
         )
 
         /**
@@ -582,7 +632,14 @@ class TaskOrchestrator(
         _executionState.update { state ->
             state.copy(
                 actions = state.actions.map { step ->
-                    if (step.id == id) step.copy(status = status, resultNote = note) else step
+                    if (step.id == id) {
+                        step.copy(
+                            status = status,
+                            verified = status == StepExecutionStatus.COMPLETED,
+                            resultNote = note,
+                            errorMessage = if (status == StepExecutionStatus.FAILED) note else ""
+                        )
+                    } else step
                 }
             )
         }

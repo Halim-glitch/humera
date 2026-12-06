@@ -17,6 +17,8 @@ val PlasmaViolet = Color(0xFF9D4EDD)
 val HoloMint = Color(0xFF00F5B8)
 val AlertCrimson = Color(0xFFFF3B6B)
 val AmberWarning = Color(0xFFFFB703)
+val SolarGold = Color(0xFFFFD166)
+val WarmGoldBorder = Color(0x55FFD166)
 
 // Crisp luminous text hierarchy
 val StarlightWhite = Color(0xFFF0F6FF)

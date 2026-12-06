@@ -57,6 +57,7 @@ import com.example.ui.theme.MutedSlate
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PlasmaViolet
+import com.example.ui.theme.SolarGold
 import com.example.ui.theme.StarlightWhite
 import kotlin.math.PI
 import kotlin.math.cos
@@ -102,9 +103,10 @@ fun HumeraHolographicCore(
     )
 
     val (primaryGlow, secondaryGlow, tertiaryGlow) = when (state) {
-        AssistantState.IDLE -> Triple(NeonCyan, ElectricBlue, PlasmaViolet)
+        AssistantState.IDLE -> Triple(NeonCyan, ElectricBlue, SolarGold)
+        AssistantState.CONNECTING -> Triple(SolarGold, NeonCyan, ElectricBlue)
         AssistantState.LISTENING -> Triple(HoloMint, NeonCyan, ElectricBlue)
-        AssistantState.THINKING -> Triple(PlasmaViolet, NeonCyan, ElectricBlue)
+        AssistantState.THINKING -> Triple(PlasmaViolet, NeonCyan, SolarGold)
         AssistantState.EXECUTING -> Triple(ElectricBlue, HoloMint, NeonCyan)
         AssistantState.SPEAKING -> Triple(NeonCyan, PlasmaViolet, HoloMint)
         AssistantState.ERROR -> Triple(AlertCrimson, AmberWarning, AlertCrimson)
@@ -115,17 +117,19 @@ fun HumeraHolographicCore(
     val reactiveBoost = when (state) {
         AssistantState.LISTENING -> 0.08f + audioLevel.coerceIn(0f, 1f) * 0.22f
         AssistantState.SPEAKING -> 0.06f + effectivePulse * 0.14f
+        AssistantState.CONNECTING -> 0.05f + effectivePulse * 0.12f
         AssistantState.ERROR -> 0.05f + effectivePulse * 0.12f
         else -> effectivePulse * 0.06f
     }
 
     val stateLabel = when (state) {
         AssistantState.IDLE -> "TAP TO TALK"
+        AssistantState.CONNECTING -> "CONNECTING"
         AssistantState.LISTENING -> "LISTENING"
-        AssistantState.THINKING -> "PROCESSING"
+        AssistantState.THINKING -> "THINKING"
         AssistantState.EXECUTING -> "EXECUTING"
         AssistantState.SPEAKING -> "SPEAKING"
-        AssistantState.ERROR -> "ATTENTION"
+        AssistantState.ERROR -> "ERROR"
         AssistantState.PAUSED -> "PAUSED"
     }
 

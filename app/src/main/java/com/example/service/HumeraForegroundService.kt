@@ -19,8 +19,7 @@ import com.example.data.local.HumeraPreferencesRepository
 import com.example.domain.models.AssistantState
 import com.example.domain.models.HumeraSettings
 import com.example.floating.overlay.FloatingBubbleController
-import com.example.voice.audio.HumeraSpeechEngine
-import com.example.voice.audio.WakeWordEngine
+import com.example.voice.wakeword.OfflineWakeWordDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +44,9 @@ object HumeraServiceBus {
     private val _isWakeStandbyActive = MutableStateFlow(false)
     val isWakeStandbyActive: StateFlow<Boolean> = _isWakeStandbyActive.asStateFlow()
 
+    private val _wakeStatusMessage = MutableStateFlow("Offline wake-word inactive")
+    val wakeStatusMessage: StateFlow<String> = _wakeStatusMessage.asStateFlow()
+
     private val _currentState = MutableStateFlow(AssistantState.IDLE)
     val currentState: StateFlow<AssistantState> = _currentState.asStateFlow()
 
@@ -57,8 +59,9 @@ object HumeraServiceBus {
         _currentState.value = if (paused) AssistantState.PAUSED else AssistantState.IDLE
     }
 
-    internal fun setWakeStandbyActive(active: Boolean) {
+    internal fun setWakeStandbyActive(active: Boolean, statusNote: String? = null) {
         _isWakeStandbyActive.value = active
+        if (statusNote != null) _wakeStatusMessage.value = statusNote
     }
 
     fun publishState(state: AssistantState) {
@@ -66,6 +69,11 @@ object HumeraServiceBus {
     }
 }
 
+/**
+ * Foreground Assistant Service managing the Floating Humera Orb and genuine 100% offline
+ * local acoustic wake-word detection ([OfflineWakeWordDetector]) with clear microphone privacy
+ * notification indicators and strict Android foreground service compliance.
+ */
 class HumeraForegroundService : Service() {
 
     companion object {
@@ -80,8 +88,7 @@ class HumeraForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var prefsRepo: HumeraPreferencesRepository
     private var bubbleController: FloatingBubbleController? = null
-    private var wakeSpeechEngine: HumeraSpeechEngine? = null
-    private val wakeWordEngine = WakeWordEngine()
+    private var offlineWakeDetector: OfflineWakeWordDetector? = null
     private var latestSettings: HumeraSettings = HumeraSettings()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -89,7 +96,7 @@ class HumeraForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefsRepo = HumeraPreferencesRepository(applicationContext)
-        wakeSpeechEngine = HumeraSpeechEngine(applicationContext)
+        offlineWakeDetector = OfflineWakeWordDetector(applicationContext)
         bubbleController = FloatingBubbleController(
             context = this,
             onSingleTap = { openMainActivity(launchVoice = false, openSettings = false) },
@@ -126,7 +133,7 @@ class HumeraForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopWakeStandby()
+                stopWakeStandby("Offline wake-word stopped.")
                 bubbleController?.hide()
                 HumeraServiceBus.setRunning(false)
                 HumeraServiceBus.setPaused(false)
@@ -142,12 +149,16 @@ class HumeraForegroundService : Service() {
             ACTION_TOGGLE_PAUSE -> {
                 val nextPaused = !HumeraServiceBus.isPaused.value
                 HumeraServiceBus.setPaused(nextPaused)
-                syncWakeStandby(latestSettings, nextPaused)
+                if (nextPaused) {
+                    offlineWakeDetector?.pause()
+                    HumeraServiceBus.setWakeStandbyActive(false, "Offline wake-word paused")
+                } else {
+                    syncWakeStandby(latestSettings, isPaused = false)
+                }
                 updateNotification()
                 return START_STICKY
             }
             else -> {
-                // Covers ACTION_START as well as null-intent process recreation under START_STICKY
                 HumeraServiceBus.setRunning(true)
                 startForegroundSafely()
                 syncOverlayWithSettings(latestSettings)
@@ -209,42 +220,42 @@ class HumeraForegroundService : Service() {
             HumeraServiceBus.isForegroundRunning.value
 
         if (!shouldListen) {
-            stopWakeStandby()
+            stopWakeStandby(if (isPaused) "Offline wake-word paused" else "Offline wake-word inactive")
             return
         }
 
-        if (HumeraServiceBus.isWakeStandbyActive.value) return
+        val detector = offlineWakeDetector ?: return
+        if (detector.isRunning.value) {
+            detector.resume()
+            HumeraServiceBus.setWakeStandbyActive(true, "Offline mic active for \"${settings.wakePhrase}\"")
+            return
+        }
 
-        val engine = wakeSpeechEngine ?: return
-        HumeraServiceBus.setWakeStandbyActive(true)
-        engine.startWakeStandby(
-            languageSetting = settings.assistantLanguage,
-            onHeardTranscript = { transcript ->
-                val result = wakeWordEngine.evaluateWakePhrase(
-                    transcript = transcript,
-                    configuredPhrase = latestSettings.wakePhrase,
-                    sensitivity = latestSettings.wakeSensitivity
-                )
-                if (result.detected) {
-                    // Release standby mic immediately so MainActivity command capture gets exclusive mic access
-                    stopWakeStandby()
-                    openMainActivity(
-                        launchVoice = result.trailingCommand.isBlank(),
-                        openSettings = false,
-                        wakeCommand = result.trailingCommand
-                    )
-                }
+        detector.startDetection(
+            phrase = settings.wakePhrase,
+            sensitivity = settings.wakeSensitivity,
+            onDetected = { confidence ->
+                Log.i(TAG, "Offline wake phrase '${settings.wakePhrase}' matched (score=$confidence)")
+                // Pause offline mic immediately so command SpeechRecognizer gets exclusive mic access
+                detector.pause()
+                HumeraServiceBus.setWakeStandbyActive(false, "Wake phrase triggered — listening for command")
+                openMainActivity(launchVoice = true, openSettings = false)
             },
-            onFatalError = { err ->
-                Log.w(TAG, "Wake standby paused: $err")
-                HumeraServiceBus.setWakeStandbyActive(false)
+            onError = { err ->
+                Log.w(TAG, "Offline wake detector note: $err")
+                HumeraServiceBus.setWakeStandbyActive(false, err)
+                updateNotification()
             }
         )
+        if (detector.isRunning.value) {
+            HumeraServiceBus.setWakeStandbyActive(true, "Offline mic active for \"${settings.wakePhrase}\"")
+            updateNotification()
+        }
     }
 
-    private fun stopWakeStandby() {
-        wakeSpeechEngine?.stopListening()
-        HumeraServiceBus.setWakeStandbyActive(false)
+    private fun stopWakeStandby(note: String) {
+        offlineWakeDetector?.stop()
+        HumeraServiceBus.setWakeStandbyActive(false, note)
     }
 
     private fun openMainActivity(
@@ -299,14 +310,21 @@ class HumeraForegroundService : Service() {
         )
 
         val contentText = when {
-            isPaused -> "Paused. Tap Resume to restore assistant controls."
-            HumeraServiceBus.isWakeStandbyActive.value -> "Listening for \"${latestSettings.wakePhrase}\" while service is active."
-            else -> "Floating assistant & rapid voice actions ready."
+            isPaused -> "Paused. Microphone released. Tap Resume to restore."
+            HumeraServiceBus.isWakeStandbyActive.value ->
+                "MIC ACTIVE (Offline DSP): Listening locally for \"${latestSettings.wakePhrase}\"."
+            else -> "Floating assistant & rapid voice controls ready."
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle(if (isPaused) "Humera Paused" else "Humera AI Active")
+            .setContentTitle(
+                when {
+                    isPaused -> "Humera Paused"
+                    HumeraServiceBus.isWakeStandbyActive.value -> "Humera Offline Mic Active"
+                    else -> "Humera AI Active"
+                }
+            )
             .setContentText(contentText)
             .setOngoing(true)
             .setContentIntent(openPending)
@@ -321,9 +339,8 @@ class HumeraForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopWakeStandby()
-        wakeSpeechEngine?.release()
-        wakeSpeechEngine = null
+        stopWakeStandby("Service stopped")
+        offlineWakeDetector = null
         bubbleController?.hide()
         bubbleController = null
         HumeraServiceBus.setRunning(false)

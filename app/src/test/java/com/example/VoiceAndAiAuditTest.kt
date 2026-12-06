@@ -3,15 +3,25 @@ package com.example
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.gemini.AiFailoverRunner
+import com.example.ai.gemini.GeminiRestClient
 import com.example.ai.gemini.HumeraModelConfig
 import com.example.ai.gemini.MalformedAiPlanException
 import com.example.ai.gemini.TaskPlanValidator
+import com.example.ai.provider.AiChatRequest
+import com.example.ai.provider.AiErrorKind
+import com.example.ai.provider.AiProviderException
+import com.example.ai.provider.AiProviderType
+import com.example.ai.provider.AiTurn
+import com.example.ai.provider.OpenAiCompatibleRestClient
+import com.example.ai.provider.UrlSecurityValidator
 import com.example.core.database.SensitiveDataGuard
 import com.example.domain.models.ActionRisk
 import com.example.voice.audio.HumeraTtsEngine
 import com.example.voice.audio.VoiceControlCommand
 import com.example.voice.audio.WakeWordEngine
-import com.google.firebase.ai.type.ThinkingLevel
+import com.example.voice.wakeword.AcousticWakeDsp
+import com.example.voice.wakeword.AcousticWakeTemplate
+import com.example.voice.wakeword.LocalWakeTemplateStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -24,6 +34,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.sin
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -81,6 +94,50 @@ class VoiceAndAiAuditTest {
     }
 
     @Test
+    fun offlineAcousticWakeDsp_matchesEnrolledToneAndRejectsMismatchedAudio() {
+        val phraseA = synthesizeMultiTone(listOf(450.0, 1050.0), durationMs = 500)
+        val phraseASimilar = synthesizeMultiTone(listOf(455.0, 1045.0), durationMs = 520)
+        val phraseDifferent = synthesizeMultiTone(listOf(3000.0, 4200.0), durationMs = 500)
+
+        assertTrue(AcousticWakeDsp.computeRms(phraseA) > 0.2f)
+        val seqA = AcousticWakeDsp.extractFeatureSequence(phraseA)
+        val seqSimilar = AcousticWakeDsp.extractFeatureSequence(phraseASimilar)
+        val seqDiff = AcousticWakeDsp.extractFeatureSequence(phraseDifferent)
+
+        assertTrue(seqA.size >= 15)
+        val selfSim = AcousticWakeDsp.computeDtwSimilarity(seqA, seqSimilar)
+        val diffSim = AcousticWakeDsp.computeDtwSimilarity(seqA, seqDiff)
+
+        assertTrue("Similar acoustic phrase should score high (got $selfSim)", selfSim > 0.85f)
+        assertTrue("Distinct frequency phrase should score lower than similar ($diffSim vs $selfSim)", diffSim < selfSim - 0.20f)
+
+        // Length ratio > 2.5x rejected safely
+        val veryShort = seqA.take(3)
+        assertEquals(0f, AcousticWakeDsp.computeDtwSimilarity(seqA, veryShort), 0.001f)
+    }
+
+    @Test
+    fun localWakeTemplateStore_persistsAndClearsTemplates() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = File(context.cacheDir, "test_wake_templates.json")
+        val store = LocalWakeTemplateStore(file)
+        store.clearAll()
+
+        val sample = AcousticWakeTemplate(
+            phrase = "Hey Humera",
+            frames = listOf(floatArrayOf(0.5f, 0.5f, 0f, 0f, 0f, 0f, 0f, 0f))
+        )
+        store.saveTemplates(listOf(sample))
+        val loaded = store.loadTemplates()
+        assertEquals(1, loaded.size)
+        assertEquals("Hey Humera", loaded[0].phrase)
+        assertEquals(8, loaded[0].frames[0].size)
+
+        store.clearAll()
+        assertTrue(store.loadTemplates().isEmpty())
+    }
+
+    @Test
     fun ttsEngine_immediateInterruptInvalidatesSessionAndClearsSpeakingState() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val tts = HumeraTtsEngine(context)
@@ -94,106 +151,143 @@ class VoiceAndAiAuditTest {
     }
 
     @Test
-    fun modelConfig_sanitizesDeprecatedModelsAndMapsValidThinkingLevels() {
-        assertEquals(HumeraModelConfig.PRIMARY_MODEL, HumeraModelConfig.sanitizeModelName("gemini-2.0-flash"))
-        assertEquals(HumeraModelConfig.PRIMARY_MODEL, HumeraModelConfig.sanitizeModelName("gemini-1.5-pro"))
-        assertEquals(HumeraModelConfig.FALLBACK_MODEL, HumeraModelConfig.sanitizeModelName("gemini-3.5-flash-lite"))
-        assertEquals(HumeraModelConfig.ALTERNATE_FLASH_MODEL, HumeraModelConfig.sanitizeModelName("gemini-3.8-flash"))
-
-        assertEquals(ThinkingLevel.LOW, HumeraModelConfig.thinkingLevelForModel(HumeraModelConfig.PRIMARY_MODEL))
-        assertEquals(ThinkingLevel.LOW, HumeraModelConfig.thinkingLevelForModel(HumeraModelConfig.ALTERNATE_FLASH_MODEL))
-        assertEquals(ThinkingLevel.MINIMAL, HumeraModelConfig.thinkingLevelForModel(HumeraModelConfig.FALLBACK_MODEL))
+    fun modelConfig_resolvesCurrentGeminiAndGroqModelsAndRejectsRetiredIds() {
+        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-1.5-pro"))
+        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-3.5-flash-lite"))
+        assertEquals("gemini-2.5-pro", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-2.5-pro"))
+        assertEquals("llama-3.3-70b-versatile", HumeraModelConfig.resolveModel(AiProviderType.GROQ, "llama-3.3-70b-versatile"))
+        assertEquals(
+            HumeraModelConfig.FALLBACK_GEMINI_MODEL,
+            HumeraModelConfig.fallbackModelFor(AiProviderType.GEMINI, HumeraModelConfig.DEFAULT_GEMINI_MODEL)
+        )
     }
 
     @Test
-    fun failoverRunner_fallsBackOnPrimaryTimeoutAndTransientError() = runTest {
-        val calledModels = mutableListOf<String>()
-        val timeoutResult = AiFailoverRunner.executeWithFailover(
-            primary = "primary",
-            fallback = "fallback",
-            primaryTimeoutMs = 50L,
-            fallbackTimeoutMs = 500L
-        ) { model ->
-            calledModels.add(model)
-            if (model == "primary") {
-                delay(200L)
-                "never"
-            } else {
-                "recovered_after_timeout"
-            }
-        }
-        assertEquals("recovered_after_timeout", timeoutResult)
-        assertEquals(listOf("primary", "fallback"), calledModels)
+    fun geminiRestClient_buildsPayloadParsesTokensAndMapsHttpErrors() {
+        val payload = GeminiRestClient.buildChatPayload(
+            AiChatRequest(
+                model = "gemini-2.5-flash",
+                systemInstruction = "Be Jarvis.",
+                history = listOf(AiTurn("user", "Hi"), AiTurn("assistant", "Hello")),
+                userMessage = "What time is it?",
+                temperature = 0.6f,
+                maxOutputTokens = 1024
+            )
+        )
+        assertEquals(3, payload.getJSONArray("contents").length())
+        assertTrue(payload.has("systemInstruction"))
 
-        val transientCalls = mutableListOf<String>()
-        val transientResult = AiFailoverRunner.executeWithFailover(
-            primary = "primary",
-            fallback = "fallback",
-            transientChecker = { it.message?.contains("429") == true }
-        ) { model ->
-            transientCalls.add(model)
-            if (model == "primary") {
-                throw IllegalStateException("HTTP 429 resource exhausted")
+        val sampleResp = """
+            {
+              "candidates": [{"content": {"parts": [{"text": "All systems nominal."}]}}],
+              "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 12, "totalTokenCount": 54}
             }
-            "recovered_after_429"
-        }
-        assertEquals("recovered_after_429", transientResult)
-        assertEquals(listOf("primary", "fallback"), transientCalls)
+        """.trimIndent()
+        val (text, usage) = GeminiRestClient.parseGenerateResponse(sampleResp)
+        assertEquals("All systems nominal.", text)
+        assertEquals(54, usage.totalTokens)
+
+        assertEquals(AiErrorKind.INVALID_API_KEY, GeminiRestClient.mapHttpError(401, """{"error":{"message":"API key invalid"}}""").kind)
+        assertEquals(AiErrorKind.QUOTA_EXCEEDED, GeminiRestClient.mapHttpError(429, """{"error":{"message":"Daily quota exhausted"}}""").kind)
+        assertEquals(AiErrorKind.RATE_LIMITED, GeminiRestClient.mapHttpError(429, """{"error":{"message":"Too many requests per minute"}}""").kind)
+        assertEquals(AiErrorKind.SERVER_ERROR, GeminiRestClient.mapHttpError(503, """{"error":{"message":"Unavailable"}}""").kind)
     }
 
     @Test
-    fun failoverRunner_doesNotFallbackOnAppCheckOr403AndPreservesCancellation() = runTest {
-        assertFalse(AiFailoverRunner.isTransientMessage("HTTP 403 App Check token is invalid"))
-        assertFalse(AiFailoverRunner.isTransientMessage("HTTP 400 Invalid thinking level"))
-        assertTrue(AiFailoverRunner.isTransientMessage("HTTP 503 Service Unavailable"))
-        assertTrue(AiFailoverRunner.isTransientMessage("HTTP 429 Too Many Requests"))
+    fun openAiCompatibleClient_parsesCompletionsAndEnforcesHttpsUrlValidation() {
+        val body = """
+            {
+              "choices": [{"message": {"content": "Ready to assist."}}],
+              "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+            }
+        """.trimIndent()
+        val (content, usage) = OpenAiCompatibleRestClient.parseNonStreamingCompletion(body)
+        assertEquals("Ready to assist.", content)
+        assertEquals(30, usage.totalTokens)
+
+        assertEquals(
+            AiErrorKind.QUOTA_EXCEEDED,
+            OpenAiCompatibleRestClient.mapHttpError(AiProviderType.GROQ, 429, """{"error":{"message":"Insufficient quota"}}""").kind
+        )
+        assertEquals(
+            "https://api.groq.com/openai/v1",
+            UrlSecurityValidator.validateHttpsBaseUrl("https://api.groq.com/openai/v1/")
+        )
+
+        val blockedUrls = listOf(
+            "http://api.openai.com/v1",
+            "https://localhost/v1",
+            "https://127.0.0.1/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/v1",
+            "https://192.168.1.10/v1"
+        )
+        for (bad in blockedUrls) {
+            var threw = false
+            try {
+                UrlSecurityValidator.validateHttpsBaseUrl(bad)
+            } catch (_: AiProviderException) {
+                threw = true
+            }
+            assertTrue("Expected UrlSecurityValidator to block $bad", threw)
+        }
+    }
+
+    @Test
+    fun failoverRunner_fallsBackOnTransientErrorAndPreservesCancellation() = runTest {
+        val called = mutableListOf<String>()
+        val result = AiFailoverRunner.executeWithFailover(
+            primary = "primary",
+            fallback = "fallback"
+        ) { model ->
+            called.add(model)
+            if (model == "primary") {
+                throw AiProviderException(AiErrorKind.RATE_LIMITED, 429, "Rate limited")
+            }
+            "recovered"
+        }
+        assertEquals("recovered", result)
+        assertEquals(listOf("primary", "fallback"), called)
 
         var fallbackInvoked = false
-        var threwAuthError = false
+        var threwNonTransient = false
         try {
-            AiFailoverRunner.executeWithFailover(
-                primary = "primary",
-                fallback = "fallback"
-            ) { model ->
-                if (model == "fallback") fallbackInvoked = true
-                throw IllegalStateException("HTTP 403 App Check rejected")
+            AiFailoverRunner.executeWithFailover(primary = "p", fallback = "f") { model ->
+                if (model == "f") fallbackInvoked = true
+                throw AiProviderException(AiErrorKind.BAD_REQUEST, 400, "Invalid argument")
             }
-        } catch (_: IllegalStateException) {
-            threwAuthError = true
+        } catch (_: AiProviderException) {
+            threwNonTransient = true
         }
-        assertTrue(threwAuthError)
+        assertTrue(threwNonTransient)
         assertFalse(fallbackInvoked)
 
-        var cancellationPropagated = false
+        var cancelled = false
         val job = launch {
             try {
-                AiFailoverRunner.executeWithFailover(
-                    primary = "primary",
-                    fallback = "fallback"
-                ) {
+                AiFailoverRunner.executeWithFailover(primary = "p", fallback = "f") {
                     delay(5_000L)
                     "done"
                 }
             } catch (e: CancellationException) {
-                cancellationPropagated = true
+                cancelled = true
                 throw e
             }
         }
         delay(50L)
         job.cancel()
         job.join()
-        assertTrue(cancellationPropagated)
+        assertTrue(cancelled)
     }
 
     @Test
-    fun taskPlanValidator_rejectsMalformedJsonUnsupportedTypesAndMissingTargets() {
+    fun taskPlanValidator_rejectsMalformedJsonSupportsClarificationAndEnforcesHighRisk() {
         val malformedInputs = listOf(
             "",
             "{not valid json",
             """{"intent":"single_action","assistant_reply":"Ok","actions":[{"id":"a1","type":"root_device","target":"sys"}]}""",
             """{"intent":"single_action","assistant_reply":"Ok","actions":[{"id":"a1","type":"open_app","target":""}]}"""
         )
-
         for (badJson in malformedInputs) {
             var threw = false
             try {
@@ -203,11 +297,21 @@ class VoiceAndAiAuditTest {
             }
             assertTrue("Expected MalformedAiPlanException for input: $badJson", threw)
         }
-    }
 
-    @Test
-    fun taskPlanValidator_sanitizesDanglingDependenciesAndEnforcesHighRiskForSensitiveActions() {
-        val json = """
+        val clarifyJson = """
+            {
+              "intent": "clarification_needed",
+              "assistant_reply": "Which Rahul would you like me to message?",
+              "detected_language": "EN",
+              "clarification_question": "Which Rahul should I message?",
+              "actions": []
+            }
+        """.trimIndent()
+        val clarifyParsed = TaskPlanValidator.parseCommandPlanJson(clarifyJson)
+        assertEquals("clarification_needed", clarifyParsed.taskPlan.intent)
+        assertEquals("Which Rahul should I message?", clarifyParsed.clarificationQuestion)
+
+        val multiJson = """
             {
               "intent": "multi_action",
               "assistant_reply": "Drafting message after checking battery.",
@@ -218,8 +322,7 @@ class VoiceAndAiAuditTest {
               ]
             }
         """.trimIndent()
-
-        val parsed = TaskPlanValidator.parseCommandPlanJson(json, maxTaskCount = 10)
+        val parsed = TaskPlanValidator.parseCommandPlanJson(multiJson, maxTaskCount = 10)
         assertEquals(2, parsed.taskPlan.actions.size)
         assertTrue(parsed.taskPlan.actions[0].dependsOn.isEmpty())
         assertEquals(listOf("step_1"), parsed.taskPlan.actions[1].dependsOn)
@@ -227,9 +330,23 @@ class VoiceAndAiAuditTest {
     }
 
     @Test
-    fun sensitiveDataGuard_flagsOtpAndPasswordStrings() {
+    fun sensitiveDataGuard_flagsOtpPasswordsAndApiKeys() {
         assertTrue(SensitiveDataGuard.containsSensitiveSecret("Enter your 6-digit OTP verification code"))
         assertTrue(SensitiveDataGuard.containsSensitiveSecret("Account password field"))
+        assertTrue(SensitiveDataGuard.containsSensitiveSecret("My Gemini key is AIzaSyD1234567890abcdef"))
         assertFalse(SensitiveDataGuard.containsSensitiveSecret("Open Spotify and play jazz"))
+    }
+
+    private fun synthesizeMultiTone(frequenciesHz: List<Double>, durationMs: Int): ShortArray {
+        val sampleRate = AcousticWakeDsp.SAMPLE_RATE_HZ
+        val count = (sampleRate * durationMs) / 1000
+        return ShortArray(count) { i ->
+            val t = i.toDouble() / sampleRate
+            var v = 0.0
+            for (f in frequenciesHz) {
+                v += sin(2.0 * PI * f * t)
+            }
+            ((v / frequenciesHz.size) * 18000.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
     }
 }

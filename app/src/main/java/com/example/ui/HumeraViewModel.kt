@@ -11,10 +11,17 @@ import com.example.accessibility.controller.AccessibilityController
 import com.example.accessibility.service.HumeraAccessibilityService
 import com.example.ai.gemini.HumeraAiEngine
 import com.example.ai.gemini.MalformedAiPlanException
+import com.example.ai.keymanager.ApiKeyManager
+import com.example.ai.provider.AiErrorKind
+import com.example.ai.provider.AiProviderException
+import com.example.ai.provider.AiProviderType
 import com.example.automation.orchestrator.TaskOrchestrator
+import com.example.automation.planner.OfflineCommandRouter
+import com.example.core.database.ApiKeyEntity
 import com.example.core.database.AutomationLogEntity
 import com.example.core.database.ConversationMessageEntity
 import com.example.core.database.HumeraDatabase
+import com.example.core.database.LocalDataPortabilityManager
 import com.example.core.database.MemoryItemEntity
 import com.example.core.database.SensitiveDataGuard
 import com.example.core.permissions.PermissionStatusTracker
@@ -38,9 +45,12 @@ import com.example.voice.audio.HumeraSpeechEngine
 import com.example.voice.audio.HumeraTtsEngine
 import com.example.voice.audio.VoiceControlCommand
 import com.example.voice.audio.WakeWordEngine
+import com.example.voice.wakeword.OfflineWakeWordDetector
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +58,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "HumeraViewModel"
 
@@ -58,6 +69,8 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     private val conversationDao = database.conversationDao()
     private val memoryDao = database.memoryDao()
     private val automationLogDao = database.automationLogDao()
+    private val apiKeyDao = database.apiKeyDao()
+    private val tokenUsageDao = database.tokenUsageDao()
 
     val preferencesRepo = HumeraPreferencesRepository(appContext)
     val deviceControl = DeviceControlManager(appContext)
@@ -65,8 +78,10 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val accessibilityController = AccessibilityController(appContext)
     val permissionTracker = PermissionStatusTracker(appContext)
 
-    private val aiEngine = HumeraAiEngine()
+    val apiKeyManager = ApiKeyManager(apiKeyDao, tokenUsageDao)
+    private val aiEngine = HumeraAiEngine(apiKeyManager)
     private val wakeWordEngine = WakeWordEngine()
+    private val offlineWakeDetector = OfflineWakeWordDetector(appContext)
     private val speechEngine = HumeraSpeechEngine(appContext)
     private val ttsEngine = HumeraTtsEngine(appContext)
 
@@ -100,6 +115,21 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     private val _permissionStatuses = MutableStateFlow<List<PermissionStatusItem>>(emptyList())
     val permissionStatuses: StateFlow<List<PermissionStatusItem>> = _permissionStatuses.asStateFlow()
 
+    private val _validatingKeyId = MutableStateFlow<Long?>(null)
+    val validatingKeyId: StateFlow<Long?> = _validatingKeyId.asStateFlow()
+
+    private val _keyValidationBanner = MutableStateFlow<String?>(null)
+    val keyValidationBanner: StateFlow<String?> = _keyValidationBanner.asStateFlow()
+
+    private val _isEnrollingWakeWord = MutableStateFlow(false)
+    val isEnrollingWakeWord: StateFlow<Boolean> = _isEnrollingWakeWord.asStateFlow()
+
+    private val _wakeEnrollmentBanner = MutableStateFlow<String?>(null)
+    val wakeEnrollmentBanner: StateFlow<String?> = _wakeEnrollmentBanner.asStateFlow()
+
+    private val _exportedDataJson = MutableStateFlow<String?>(null)
+    val exportedDataJson: StateFlow<String?> = _exportedDataJson.asStateFlow()
+
     val settings: StateFlow<HumeraSettings> = preferencesRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HumeraSettings())
 
@@ -111,6 +141,12 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
 
     val automationLogs: StateFlow<List<AutomationLogEntity>> = automationLogDao.observeLogs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val apiKeys: StateFlow<List<ApiKeyEntity>> = apiKeyManager.allKeysFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val totalTokensUsed: StateFlow<Long> = tokenUsageDao.observeTotalTokens()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     val appAliases: StateFlow<Map<String, String>> = preferencesRepo.appAliasesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
@@ -125,6 +161,8 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val isScreenProjectionActive: StateFlow<Boolean> = ScreenCaptureSessionHolder.isProjectionActive
     val isForegroundServiceRunning: StateFlow<Boolean> = HumeraServiceBus.isForegroundRunning
     val isWakeStandbyActive: StateFlow<Boolean> = HumeraServiceBus.isWakeStandbyActive
+    val wakeStatusMessage: StateFlow<String> = HumeraServiceBus.wakeStatusMessage
+    val enrolledWakeTemplateCount: StateFlow<Int> = offlineWakeDetector.enrolledTemplateCount
 
     val taskOrchestrator = TaskOrchestrator(
         deviceControl = deviceControl,
@@ -138,6 +176,8 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val taskExecutionState: StateFlow<TaskExecutionState> = taskOrchestrator.executionState
 
     private var activeAiJob: Job? = null
+    private var suppressNextContinuousRearm = false
+    private var lastWasSpeaking = false
 
     init {
         refreshPermissionsAndTelemetry()
@@ -153,11 +193,36 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             ttsEngine.isSpeaking.collect { speaking ->
                 if (speaking) {
+                    lastWasSpeaking = true
                     setAssistantState(AssistantState.SPEAKING)
-                } else if (_assistantState.value == AssistantState.SPEAKING) {
-                    setAssistantState(AssistantState.IDLE)
+                } else {
+                    if (_assistantState.value == AssistantState.SPEAKING) {
+                        setAssistantState(AssistantState.IDLE)
+                    }
+                    // Continuous hands-free conversation mode: re-arm voice listening after TTS completes
+                    val shouldRearm = lastWasSpeaking &&
+                        !suppressNextContinuousRearm &&
+                        settings.value.continuousConversationEnabled &&
+                        settings.value.microphoneAllowed &&
+                        permissionTracker.hasMicrophonePermission() &&
+                        _assistantState.value == AssistantState.IDLE &&
+                        !taskExecutionState.value.isRunning
+                    lastWasSpeaking = false
+                    suppressNextContinuousRearm = false
+                    if (shouldRearm) {
+                        delay(350L)
+                        if (_assistantState.value == AssistantState.IDLE && !isListening.value) {
+                            toggleVoiceListening()
+                        }
+                    }
                 }
             }
+        }
+
+        // Apply configured data retention window cleanly in background
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(1500L)
+            applyDataRetentionInternal(settings.value.dataRetentionDays)
         }
     }
 
@@ -196,8 +261,106 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         _visionError.value = null
     }
 
+    // ==================== MULTI-KEY VAULT MANAGEMENT ====================
+
+    fun addApiKey(
+        provider: AiProviderType,
+        label: String,
+        rawKey: String,
+        customBaseUrl: String = ""
+    ) {
+        viewModelScope.launch {
+            try {
+                val id = withContext(Dispatchers.IO) {
+                    apiKeyManager.addApiKey(provider, label, rawKey, customBaseUrl)
+                }
+                _keyValidationBanner.value = "Encrypted and saved ${provider.displayName} key to Android Keystore vault."
+                validateApiKey(id)
+            } catch (e: Exception) {
+                _keyValidationBanner.value = e.message ?: "Unable to save API key."
+            }
+        }
+    }
+
+    fun deleteApiKey(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyManager.deleteKey(id)
+            _keyValidationBanner.value = "API key removed from local vault."
+        }
+    }
+
+    fun setApiKeyEnabled(id: Long, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyManager.setKeyEnabled(id, enabled)
+        }
+    }
+
+    fun resetApiKeyHealth(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyManager.resetKeyHealth(id)
+            _keyValidationBanner.value = "Key cooldown and quota flag reset."
+        }
+    }
+
+    fun validateApiKey(id: Long) {
+        viewModelScope.launch {
+            _validatingKeyId.value = id
+            _keyValidationBanner.value = "Validating API key over HTTPS..."
+            try {
+                val res = withContext(Dispatchers.IO) { aiEngine.validateStoredKey(id) }
+                _keyValidationBanner.value = if (res.isValid) {
+                    "Verified: ${res.message}"
+                } else {
+                    "Validation failed: ${res.message}"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _keyValidationBanner.value = "Validation error: ${e.localizedMessage ?: "Network failure"}"
+            } finally {
+                _validatingKeyId.value = null
+            }
+        }
+    }
+
+    // ==================== OFFLINE WAKE-WORD VOICE ENROLLMENT ====================
+
+    fun enrollOfflineWakeWordSample() {
+        if (!permissionTracker.hasMicrophonePermission()) {
+            _wakeEnrollmentBanner.value = "Grant Microphone permission first before enrolling a voice sample."
+            return
+        }
+        if (_isEnrollingWakeWord.value) return
+        val phrase = settings.value.wakePhrase
+        viewModelScope.launch {
+            _isEnrollingWakeWord.value = true
+            _wakeEnrollmentBanner.value = "Speak \"$phrase\" clearly now (recording 1.6s offline sample)..."
+            ttsEngine.interruptImmediately()
+            speechEngine.stopListening()
+            val (ok, message) = withContext(Dispatchers.IO) {
+                offlineWakeDetector.enrollWakeSample(phrase)
+            }
+            _isEnrollingWakeWord.value = false
+            _wakeEnrollmentBanner.value = message
+            if (ok && settings.value.voiceActivationEnabled) {
+                // Restart foreground detector so it picks up the newly enrolled template immediately
+                startOrUpdateForegroundService()
+            }
+        }
+    }
+
+    fun clearOfflineWakeTemplates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            offlineWakeDetector.clearEnrolledTemplates()
+            _wakeEnrollmentBanner.value = "Cleared all local offline wake-word voice templates."
+        }
+    }
+
+    // ==================== VOICE & BARGE-IN CONTROLS ====================
+
     /** Interrupts active TTS, active AI streaming, or active listening cleanly (Barge-In). */
     fun interruptAllActivity(reason: String = "Stopped.") {
+        suppressNextContinuousRearm = true
         ttsEngine.interruptImmediately()
         speechEngine.stopListening()
         activeAiJob?.cancel()
@@ -222,6 +385,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (isListening.value) {
+            suppressNextContinuousRearm = true
             speechEngine.stopListening()
             setAssistantState(AssistantState.IDLE)
             _statusBanner.value = "Listening stopped."
@@ -230,6 +394,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
 
         // Barge-in: immediately interrupt Humera if currently speaking or generating
         if (ttsEngine.isSpeaking.value || activeAiJob?.isActive == true) {
+            suppressNextContinuousRearm = true
             ttsEngine.interruptImmediately()
             activeAiJob?.cancel()
             activeAiJob = null
@@ -244,14 +409,15 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             languageSetting = settings.value.assistantLanguage,
             onPartial = { partial ->
                 _statusBanner.value = partial
-                // Instant voice barge-in control phrases
                 when (wakeWordEngine.detectControlCommand(partial)) {
                     VoiceControlCommand.STOP_LISTENING -> {
+                        suppressNextContinuousRearm = true
                         speechEngine.stopListening()
                         setAssistantState(AssistantState.IDLE)
                         _statusBanner.value = "Stopped listening."
                     }
                     VoiceControlCommand.BE_QUIET -> {
+                        suppressNextContinuousRearm = true
                         ttsEngine.interruptImmediately()
                         _statusBanner.value = "Speech silenced."
                     }
@@ -259,6 +425,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                         interruptAllActivity("Cancelled all active tasks.")
                     }
                     VoiceControlCommand.SLEEP_MODE -> {
+                        suppressNextContinuousRearm = true
                         speechEngine.stopListening()
                         ttsEngine.interruptImmediately()
                         setAssistantState(AssistantState.PAUSED)
@@ -283,11 +450,13 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         val control = wakeWordEngine.detectControlCommand(rawTranscript)
         when (control) {
             VoiceControlCommand.STOP_LISTENING -> {
+                suppressNextContinuousRearm = true
                 setAssistantState(AssistantState.IDLE)
                 _statusBanner.value = "Stopped listening."
                 return
             }
             VoiceControlCommand.BE_QUIET -> {
+                suppressNextContinuousRearm = true
                 ttsEngine.interruptImmediately()
                 setAssistantState(AssistantState.IDLE)
                 _statusBanner.value = "Audio muted."
@@ -298,6 +467,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
             VoiceControlCommand.SLEEP_MODE -> {
+                suppressNextContinuousRearm = true
                 ttsEngine.interruptImmediately()
                 setAssistantState(AssistantState.PAUSED)
                 _statusBanner.value = "Humera is sleeping. Tap the core to resume."
@@ -317,7 +487,9 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         submitUserCommand(cleaned, speakReply = true)
     }
 
-    /** Main entry point for both voice and text prompts (intelligently plans tasks OR streams conversation). */
+    // ==================== INTELLIGENT COMMAND & STREAMING ENGINE ====================
+
+    /** Main entry point for both voice and text prompts (offline router, AI task planner, or streaming chat). */
     fun submitUserCommand(
         rawInput: String,
         speakReply: Boolean = true,
@@ -326,7 +498,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         val input = rawInput.trim()
         if (input.isEmpty()) return
 
-        // Interrupt any active speech/stream when a new command arrives
+        suppressNextContinuousRearm = false
         ttsEngine.interruptImmediately()
         activeAiJob?.cancel()
         _errorBanner.value = null
@@ -334,31 +506,52 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
 
         val currentSettings = settings.value
         val online = deviceControl.refreshTelemetry().isOnline
+        val provider = AiProviderType.fromId(currentSettings.selectedProvider)
 
         activeAiJob = viewModelScope.launch {
             conversationDao.insertMessage(
                 ConversationMessageEntity(role = "user", content = input)
             )
 
+            // Genuine Offline / Local-Only execution without cloud AI
             if (currentSettings.localOnlyMode || !online) {
                 handleOfflineOrLocalCommand(input, speakReply, isLocalOnly = currentSettings.localOnlyMode)
                 return@launch
             }
 
-            setAssistantState(AssistantState.THINKING)
-            _statusBanner.value = "Analyzing intent & planning..."
+            setAssistantState(AssistantState.CONNECTING)
+            _statusBanner.value = "Connecting to ${provider.displayName} (${currentSettings.selectedModel})..."
 
             try {
                 val likelyAction = forceAutomationPlanner || looksLikeDeviceOrMultiAction(input)
                 if (likelyAction) {
+                    setAssistantState(AssistantState.THINKING)
+                    _statusBanner.value = "Planning safe actions..."
                     val parsed = aiEngine.planCommand(
                         userPrompt = input,
                         settings = currentSettings,
                         knownAppAliases = appAliases.value
                     )
+
+                    if (parsed.taskPlan.intent == "clarification_needed" || parsed.clarificationQuestion.isNotBlank()) {
+                        val question = parsed.clarificationQuestion.ifBlank { parsed.assistantReply }
+                        conversationDao.insertMessage(
+                            ConversationMessageEntity(
+                                role = "assistant",
+                                content = question,
+                                languageTag = parsed.detectedLanguage,
+                                taskSummary = "Clarification requested"
+                            )
+                        )
+                        _statusBanner.value = "Awaiting clarification..."
+                        setAssistantState(AssistantState.IDLE)
+                        if (speakReply) speakIfAllowed(question, parsed.detectedLanguage)
+                        return@launch
+                    }
+
                     if (parsed.taskPlan.actions.isNotEmpty()) {
                         val replyText = parsed.assistantReply.ifBlank {
-                            "Detected ${parsed.taskPlan.actions.size} task(s). Executing now."
+                            "Planned ${parsed.taskPlan.actions.size} step(s). Executing with verification."
                         }
                         conversationDao.insertMessage(
                             ConversationMessageEntity(
@@ -369,7 +562,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                         setAssistantState(AssistantState.EXECUTING)
-                        _statusBanner.value = "${parsed.taskPlan.actions.size} tasks detected — executing..."
+                        _statusBanner.value = "${parsed.taskPlan.actions.size} step(s) executing..."
                         if (speakReply) speakIfAllowed(replyText, parsed.detectedLanguage)
 
                         taskOrchestrator.executePlan(
@@ -402,34 +595,41 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // Pure streaming conversation with Gemini + Room memory
+                // Pure streaming conversation with multi-turn context + Room memory
                 val history = conversationDao.getRecentMessages(16).reversed()
                 val memoryItems = memoryDao.getAllMemories()
-                val reply = aiEngine.streamConversation(
+                setAssistantState(AssistantState.THINKING)
+                val completion = aiEngine.streamConversation(
                     userMessage = input,
                     historyEntities = history,
                     settings = currentSettings,
                     memories = memoryItems,
                     onPartialResponse = { partial ->
                         _streamingResponse.value = partial
-                        _statusBanner.value = "Streaming response..."
+                        _statusBanner.value = "Streaming from ${provider.displayName}..."
                     }
                 )
                 _streamingResponse.value = ""
-                if (reply.isNotBlank()) {
-                    val langTag = detectSimpleLanguageTag(reply)
+                if (completion.text.isNotBlank()) {
+                    val langTag = detectSimpleLanguageTag(completion.text)
+                    val tokenSummary = if (completion.tokenUsage.totalTokens > 0) {
+                        "${completion.modelUsed} • ${completion.tokenUsage.totalTokens} tokens"
+                    } else {
+                        completion.modelUsed
+                    }
                     conversationDao.insertMessage(
                         ConversationMessageEntity(
                             role = "assistant",
-                            content = reply,
-                            languageTag = langTag
+                            content = completion.text,
+                            languageTag = langTag,
+                            taskSummary = tokenSummary
                         )
                     )
-                    _statusBanner.value = "Ready."
+                    _statusBanner.value = "Ready • $tokenSummary"
                     setAssistantState(AssistantState.IDLE)
-                    if (speakReply) speakIfAllowed(reply, langTag)
+                    if (speakReply) speakIfAllowed(completion.text, langTag)
                 } else {
-                    _errorBanner.value = "Gemini returned an empty response."
+                    _errorBanner.value = "${provider.displayName} returned an empty response."
                     setAssistantState(AssistantState.ERROR)
                 }
             } catch (e: MalformedAiPlanException) {
@@ -438,10 +638,26 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                 _errorBanner.value = e.message ?: "AI returned an invalid command plan. Please rephrase."
                 _statusBanner.value = "Invalid task plan rejected."
                 setAssistantState(AssistantState.ERROR)
+            } catch (e: AiProviderException) {
+                Log.e(TAG, "AI provider error (${e.kind})", e)
+                _streamingResponse.value = ""
+                val friendly = when (e.kind) {
+                    AiErrorKind.NO_ACTIVE_KEYS -> e.message
+                    AiErrorKind.NETWORK_UNAVAILABLE ->
+                        "Network unavailable. Try local commands (battery, flashlight, volume, open app) or check connectivity."
+                    AiErrorKind.QUOTA_EXCEEDED ->
+                        "All active API keys reached quota limits. Add another key or wait for cooldown in Settings -> API Keys."
+                    AiErrorKind.RATE_LIMITED ->
+                        "Provider rate limit hit across active keys. Humera applied cooldowns automatically."
+                    else -> e.message
+                }
+                _errorBanner.value = friendly
+                _statusBanner.value = "Attention needed (${e.kind.name})."
+                setAssistantState(AssistantState.ERROR)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI request timed out", e)
                 _streamingResponse.value = ""
-                _errorBanner.value = "Request timed out after failover. Please check your connection and try again."
+                _errorBanner.value = "Request timed out. Check your internet connection or try a faster model."
                 _statusBanner.value = "Request timed out."
                 setAssistantState(AssistantState.ERROR)
             } catch (e: CancellationException) {
@@ -450,8 +666,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: Exception) {
                 Log.e(TAG, "AI request failed", e)
                 _streamingResponse.value = ""
-                val msg = e.localizedMessage ?: "Gemini AI request failed."
-                _errorBanner.value = msg
+                _errorBanner.value = e.localizedMessage ?: "AI request failed."
                 _statusBanner.value = "Attention needed."
                 setAssistantState(AssistantState.ERROR)
             }
@@ -463,67 +678,38 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         speakReply: Boolean,
         isLocalOnly: Boolean
     ) {
-        val lower = input.lowercase()
-        val response = when {
-            lower.contains("battery") -> {
-                val t = deviceControl.refreshTelemetry()
-                "Battery is at ${t.batteryLevel}% (${if (t.isCharging) "charging" else "on battery"})."
-            }
-            lower.contains("storage") -> {
-                val t = deviceControl.refreshTelemetry()
-                String.format("Available storage: %.1f GB free of %.1f GB.", t.availableStorageGb, t.totalStorageGb)
-            }
-            lower.contains("flashlight") || lower.contains("torch") -> {
-                val state = when {
-                    lower.contains("on") -> true
-                    lower.contains("off") -> false
-                    else -> null
-                }
-                deviceControl.toggleFlashlight(state)
-            }
-            lower.contains("wifi") || lower.contains("wi-fi") -> {
-                deviceControl.openWifiSettings()
-                "Opened Android Wi-Fi settings."
-            }
-            lower.contains("bluetooth") -> {
-                deviceControl.openBluetoothSettings()
-                "Opened Bluetooth settings."
-            }
-            lower.contains("camera") -> {
-                openCameraVision()
-                "Opened Camera interface."
-            }
-            lower.startsWith("open ") -> {
-                val target = input.removePrefix("open ").removePrefix("Open ").trim()
-                val match = appManager.findPackageByNameOrAlias(target, _installedApps.value, appAliases.value)
-                if (match != null && appManager.launchApp(match.packageName)) {
-                    "Launched ${match.appName}."
-                } else {
-                    "App \"$target\" was not found on this device."
-                }
-            }
-            else -> if (isLocalOnly) {
-                "Local-Only Privacy Mode is active. Basic device commands work offline; disable Local-Only Mode in Settings for Gemini cloud intelligence."
-            } else {
-                "You appear to be offline. Local device controls (battery, flashlight, app launch, settings) still work."
-            }
-        }
+        val result = OfflineCommandRouter.tryExecuteOffline(
+            rawInput = input,
+            deviceControl = deviceControl,
+            appManager = appManager,
+            installedApps = _installedApps.value,
+            aliases = appAliases.value,
+            onOpenCamera = { openCameraVision() },
+            isLocalOnlyMode = isLocalOnly
+        )
 
         conversationDao.insertMessage(
-            ConversationMessageEntity(role = "assistant", content = response, languageTag = "EN")
+            ConversationMessageEntity(
+                role = "assistant",
+                content = result.message,
+                languageTag = result.languageTag,
+                taskSummary = if (result.handled) "Offline local command" else "Offline notice"
+            )
         )
-        _statusBanner.value = response
+        _statusBanner.value = result.message
         setAssistantState(AssistantState.IDLE)
-        if (speakReply) speakIfAllowed(response, "EN")
+        if (speakReply) speakIfAllowed(result.message, result.languageTag)
     }
 
     private fun looksLikeDeviceOrMultiAction(input: String): Boolean {
         val lower = input.lowercase()
         val actionKeywords = listOf(
-            "open ", "kholo", "launch ", "search ", "volume", "flashlight", "torch",
-            "camera", "scroll", "go back", "go home", "wifi", "wi-fi", "bluetooth",
-            "settings", "battery", "storage", "play ", "pause", "next song", "screen",
-            "message", "call ", "notifications", "quick settings", "karo", "chalao", "band"
+            "open ", "kholo", "खोलो", "খোলো", "launch ", "search ", "volume", "brightness",
+            "flashlight", "torch", "टॉर्च", "টর্চ", "camera", "scroll", "swipe", "go back",
+            "go home", "recents", "wifi", "wi-fi", "bluetooth", "settings", "battery", "storage",
+            "device info", "play ", "pause", "next song", "previous song", "screen",
+            "message", "call ", "notifications", "quick settings", "karo", "chalao", "band",
+            "long press", "tap ", "click "
         )
         return actionKeywords.any { lower.contains(it) }
     }
@@ -551,12 +737,14 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    // ==================== VISION & CAMERA AI ====================
+
     fun reportVisionError(message: String) {
         _visionError.value = message
         setAssistantState(AssistantState.ERROR)
     }
 
-    /** Captures a screen frame via MediaProjection (if authorized) and sends to Gemini Vision. */
+    /** Captures a screen frame via MediaProjection (if authorized) and sends to active Vision AI provider. */
     fun triggerScreenAnalysis(instruction: String = "Analyze the currently visible Android screen, list key interactive controls, and summarize what is shown.") {
         viewModelScope.launch {
             val (_, summary) = analyzeCurrentScreenSuspend(instruction)
@@ -591,7 +779,12 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                 return false to msg
             }
             val hierarchy = accessibilityController.inspectCurrentScreen()
-            val result = aiEngine.analyzeImage(capturedBitmap, instruction, hierarchy)
+            val result = aiEngine.analyzeImage(
+                bitmap = capturedBitmap,
+                instruction = instruction,
+                settings = settings.value,
+                accessibilityHierarchyContext = hierarchy
+            )
             _latestVisionResult.value = result
             conversationDao.insertMessage(
                 ConversationMessageEntity(
@@ -625,7 +818,11 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             _visionError.value = null
             setAssistantState(AssistantState.THINKING)
             try {
-                val result = aiEngine.analyzeImage(bitmap, question)
+                val result = aiEngine.analyzeImage(
+                    bitmap = bitmap,
+                    instruction = question,
+                    settings = settings.value
+                )
                 _latestVisionResult.value = result
                 conversationDao.insertMessage(
                     ConversationMessageEntity(
@@ -649,20 +846,26 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ==================== FOREGROUND SERVICE, BUBBLE & SCREEN CAPTURE ====================
+
     fun setVoiceActivationEnabled(enabled: Boolean) {
         if (enabled && !permissionTracker.hasMicrophonePermission()) {
-            _errorBanner.value = "Grant Microphone permission first to enable foreground wake-word standby."
+            _errorBanner.value = "Grant Microphone permission first to enable offline foreground wake-word standby."
             return
         }
         updateSettings { it.copy(voiceActivationEnabled = enabled) }
         if (enabled) {
             startOrUpdateForegroundService()
-            _statusBanner.value = "Wake-word standby active for \"${settings.value.wakePhrase}\" while foreground service runs."
+            _statusBanner.value = if (enrolledWakeTemplateCount.value > 0) {
+                "Offline DSP wake-word active for \"${settings.value.wakePhrase}\" while foreground service runs."
+            } else {
+                "Foreground service started. Enroll 1+ voice sample in Settings -> Voice & Wake Word for offline detection."
+            }
         } else {
             if (!settings.value.floatingBubbleEnabled) {
                 stopForegroundAssistantService()
             }
-            _statusBanner.value = "Wake-word standby disabled."
+            _statusBanner.value = "Offline wake-word standby disabled."
         }
     }
 
@@ -728,9 +931,53 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ==================== SETTINGS, MEMORY, RETENTION, EXPORT & WIPE ====================
+
     fun updateSettings(transform: (HumeraSettings) -> HumeraSettings) {
         viewModelScope.launch {
             preferencesRepo.updateSettings(transform)
+        }
+    }
+
+    fun setDataRetentionDays(days: Int) {
+        updateSettings { it.copy(dataRetentionDays = days) }
+        viewModelScope.launch(Dispatchers.IO) {
+            applyDataRetentionInternal(days)
+        }
+    }
+
+    private suspend fun applyDataRetentionInternal(days: Int) {
+        if (days <= 0) return
+        val cutoff = System.currentTimeMillis() - days * 24L * 60L * 60L * 1000L
+        conversationDao.deleteOlderThan(cutoff)
+        automationLogDao.deleteOlderThan(cutoff)
+    }
+
+    fun exportSafeLocalData() {
+        viewModelScope.launch {
+            _exportedDataJson.value = withContext(Dispatchers.IO) {
+                LocalDataPortabilityManager.exportSafeJson(conversationDao, memoryDao)
+            }
+        }
+    }
+
+    fun dismissExportedJson() {
+        _exportedDataJson.value = null
+    }
+
+    fun clearAllLocalData() {
+        interruptAllActivity("Clearing all local data...")
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationDao.clearAll()
+            memoryDao.clearAll()
+            automationLogDao.clearLogs()
+            apiKeyDao.clearAll()
+            tokenUsageDao.clearAll()
+            offlineWakeDetector.clearEnrolledTemplates()
+            preferencesRepo.clearAllPreferences()
+            _statusBanner.value = "All local data, keys, voice templates, and settings have been wiped."
+            _keyValidationBanner.value = null
+            _wakeEnrollmentBanner.value = null
         }
     }
 
@@ -739,7 +986,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         val cleanVal = valueText.trim()
         if (cleanKey.isEmpty() || cleanVal.isEmpty()) return false
         if (SensitiveDataGuard.containsSensitiveSecret("$cleanKey $cleanVal")) {
-            _errorBanner.value = "Humera blocks saving passwords, PINs, OTPs, or banking secrets to memory."
+            _errorBanner.value = "Humera blocks saving passwords, PINs, OTPs, API keys, or banking secrets to memory."
             return false
         }
         viewModelScope.launch {
@@ -780,6 +1027,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         speechEngine.release()
         ttsEngine.release()
+        offlineWakeDetector.stop()
         deviceControl.release()
         super.onCleared()
     }

@@ -2,6 +2,20 @@ package com.example.ai.gemini
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.ai.keymanager.ApiKeyManager
+import com.example.ai.keymanager.ResolvedApiKey
+import com.example.ai.prompts.HumeraSystemPrompts
+import com.example.ai.provider.AiChatRequest
+import com.example.ai.provider.AiCompletionResult
+import com.example.ai.provider.AiErrorKind
+import com.example.ai.provider.AiJsonRequest
+import com.example.ai.provider.AiProviderClient
+import com.example.ai.provider.AiProviderException
+import com.example.ai.provider.AiProviderType
+import com.example.ai.provider.AiTurn
+import com.example.ai.provider.AiVisionRequest
+import com.example.ai.provider.KeyValidationResult
+import com.example.ai.provider.OpenAiCompatibleRestClient
 import com.example.core.database.ConversationMessageEntity
 import com.example.core.database.MemoryItemEntity
 import com.example.domain.models.ActionRisk
@@ -9,18 +23,6 @@ import com.example.domain.models.HumeraSettings
 import com.example.domain.models.PlannedAction
 import com.example.domain.models.ScreenAnalysisResult
 import com.example.domain.models.TaskPlan
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -34,33 +36,34 @@ import java.util.UUID
 private const val TAG = "HumeraAiEngine"
 
 /**
- * Centralized, validated Firebase AI Logic model configuration.
- * Only currently supported Gemini 3.x / 4.x Firebase AI Logic models are permitted.
+ * Centralized, configurable AI model catalog for direct HTTPS REST providers (Zero Firebase).
  */
 object HumeraModelConfig {
-    const val PRIMARY_MODEL = "gemini-4-hydrogen"
-    const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-    const val ALTERNATE_FLASH_MODEL = "gemini-3.8-flash"
+    const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+    const val FALLBACK_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
-    const val PRIMARY_TIMEOUT_MS = 25_000L
-    const val FALLBACK_TIMEOUT_MS = 35_000L
+    const val PRIMARY_TIMEOUT_MS = 30_000L
+    const val FALLBACK_TIMEOUT_MS = 40_000L
 
-    val SUPPORTED_MODELS: List<String> = listOf(
-        PRIMARY_MODEL,
-        FALLBACK_MODEL,
-        ALTERNATE_FLASH_MODEL
-    )
+    val SUPPORTED_MODELS: List<String> = AiProviderType.GEMINI.suggestedModels
 
-    fun sanitizeModelName(requested: String): String {
+    fun modelsForProvider(provider: AiProviderType): List<String> = provider.suggestedModels
+
+    fun resolveModel(provider: AiProviderType, requested: String): String {
         val trimmed = requested.trim()
-        return if (trimmed in SUPPORTED_MODELS) trimmed else PRIMARY_MODEL
+        // Reject retired/non-existent legacy identifiers gracefully while allowing user-entered valid model IDs
+        val retiredPrefixes = listOf("gemini-1.0", "gemini-1.5", "gemini-pro-vision", "gemini-4-hydrogen", "gemini-3.5-", "gemini-3.8-")
+        if (trimmed.isEmpty() || retiredPrefixes.any { trimmed.startsWith(it, ignoreCase = true) }) {
+            return provider.defaultModel
+        }
+        return trimmed
     }
 
-    fun thinkingLevelForModel(modelName: String): ThinkingLevel {
-        return when (sanitizeModelName(modelName)) {
-            FALLBACK_MODEL -> ThinkingLevel.MINIMAL
-            // gemini-4-hydrogen and gemini-3.8-flash reject MINIMAL with HTTP 400
-            else -> ThinkingLevel.LOW
+    fun fallbackModelFor(provider: AiProviderType, primaryModel: String): String {
+        return when (provider) {
+            AiProviderType.GEMINI -> if (primaryModel == FALLBACK_GEMINI_MODEL) DEFAULT_GEMINI_MODEL else FALLBACK_GEMINI_MODEL
+            AiProviderType.GROQ -> if (primaryModel == "llama-3.1-8b-instant") "llama-3.3-70b-versatile" else "llama-3.1-8b-instant"
+            AiProviderType.OPENAI_COMPATIBLE -> provider.defaultModel
         }
     }
 }
@@ -68,32 +71,26 @@ object HumeraModelConfig {
 class MalformedAiPlanException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /**
- * Pure, testable failover & transient retry executor preserving cooperative cancellation.
+ * Pure, testable failover & transient retry runner preserving cooperative coroutine cancellation.
  */
 object AiFailoverRunner {
-    private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-    private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-    private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-        "unavailable", "overloaded", "high demand", "resource exhausted",
-        "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
-    )
+    fun isRotatableKeyError(e: Throwable): Boolean {
+        return e is AiProviderException && (
+            e.kind == AiErrorKind.QUOTA_EXCEEDED ||
+                e.kind == AiErrorKind.RATE_LIMITED ||
+                e.kind == AiErrorKind.INVALID_API_KEY
+            )
+    }
 
     fun isTransientFailure(e: Throwable): Boolean {
         if (e is TimeoutCancellationException) return true
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            return isTransientMessage(e.message.orEmpty())
+        if (e is AiProviderException) {
+            return e.kind == AiErrorKind.RATE_LIMITED ||
+                e.kind == AiErrorKind.QUOTA_EXCEEDED ||
+                e.kind == AiErrorKind.SERVER_ERROR ||
+                e.kind == AiErrorKind.TIMEOUT
         }
         return false
-    }
-
-    fun isTransientMessage(rawMessage: String): Boolean {
-        val message = rawMessage.lowercase()
-        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-            return false
-        }
-        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-            TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
     }
 
     suspend fun <M, T> executeWithFailover(
@@ -108,14 +105,14 @@ object AiFailoverRunner {
             return withTimeout(primaryTimeoutMs) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${primaryTimeoutMs}ms; failing over", e)
+            Log.w(TAG, "Primary attempt timed out after ${primaryTimeoutMs}ms; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!transientChecker(e)) throw e
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model hit transient error (${e.message}); backing off and failing over", e)
-            delay(250L)
+            Log.w(TAG, "Primary attempt failed transiently (${e.message}); backing off and failing over", e)
+            delay(300L)
         }
 
         currentCoroutineContext().ensureActive()
@@ -124,27 +121,41 @@ object AiFailoverRunner {
 }
 
 /**
- * Strictly validates structured JSON plans returned by Gemini before handing them to TaskOrchestrator.
+ * Strictly validates structured JSON plans returned by AI providers before handing them to TaskOrchestrator.
  */
 object TaskPlanValidator {
     val ALLOWED_ACTION_TYPES: Set<String> = setOf(
-        "open_app", "search_web", "set_volume", "toggle_flashlight",
-        "open_camera", "open_wifi_settings", "open_bluetooth_settings",
+        "open_app", "search_installed_apps", "search_web", "set_volume", "set_brightness",
+        "toggle_flashlight", "open_camera", "open_wifi_settings", "open_bluetooth_settings",
         "open_display_settings", "open_sound_settings", "open_location_settings",
-        "scroll_down", "scroll_up", "swipe_left", "swipe_right", "press_back", "go_home",
-        "open_notifications", "open_quick_settings", "click_element",
-        "type_text", "media_play_pause", "media_next", "check_battery",
-        "check_storage", "analyze_screen", "send_message_draft", "make_call_confirm"
+        "open_app_settings", "open_notification_settings",
+        "scroll_down", "scroll_up", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
+        "press_back", "go_home", "open_recents", "open_notifications", "open_quick_settings",
+        "click_element", "long_press_element", "type_text", "inspect_screen_elements",
+        "media_play_pause", "media_next", "media_previous",
+        "check_battery", "check_storage", "device_info",
+        "analyze_screen", "send_message_draft", "make_call_confirm", "ask_clarification"
     )
 
     private val TARGET_REQUIRED_TYPES: Set<String> = setOf(
-        "open_app", "search_web", "click_element", "send_message_draft", "make_call_confirm"
+        "open_app", "search_installed_apps", "search_web", "click_element",
+        "long_press_element", "send_message_draft", "make_call_confirm"
+    )
+
+    private val ALWAYS_HIGH_RISK_TYPES: Set<String> = setOf(
+        "send_message_draft", "make_call_confirm"
+    )
+
+    private val HIGH_RISK_LABEL_KEYWORDS = listOf(
+        "pay", "purchase", "buy", "checkout", "transfer", "delete", "remove account",
+        "follow", "unfollow", "unsubscribe", "send message", "place call", "confirm order"
     )
 
     data class ParsedCommandPlan(
         val taskPlan: TaskPlan,
         val assistantReply: String,
-        val detectedLanguage: String
+        val detectedLanguage: String,
+        val clarificationQuestion: String = ""
     )
 
     fun parseCommandPlanJson(
@@ -155,8 +166,9 @@ object TaskPlanValidator {
             throw MalformedAiPlanException("AI planner returned an empty response.")
         }
 
+        val cleaned = extractJsonObject(jsonString)
         val root = try {
-            JSONObject(jsonString.trim())
+            JSONObject(cleaned)
         } catch (e: JSONException) {
             throw MalformedAiPlanException("AI returned malformed JSON task plan.", e)
         }
@@ -164,6 +176,7 @@ object TaskPlanValidator {
         val intent = root.optString("intent", "conversation").trim().ifBlank { "conversation" }
         val reply = root.optString("assistant_reply", "").trim()
         val lang = root.optString("detected_language", "EN").trim().uppercase().take(2).ifBlank { "EN" }
+        val clarification = root.optString("clarification_question", "").trim()
 
         val actionsJson = root.optJSONArray("actions")
         val rawActions = mutableListOf<PlannedAction>()
@@ -204,15 +217,21 @@ object TaskPlanValidator {
                     }
                 }
 
+                val label = obj.optString("label", "").trim().ifBlank {
+                    "${type.replace('_', ' ').replaceFirstChar { it.uppercase() }} $target".trim()
+                }
+                val combinedText = "$label $target $value".lowercase()
+
                 val risk = when {
-                    type == "send_message_draft" || type == "make_call_confirm" -> ActionRisk.HIGH
+                    type in ALWAYS_HIGH_RISK_TYPES -> ActionRisk.HIGH
+                    HIGH_RISK_LABEL_KEYWORDS.any { combinedText.contains(it) } -> ActionRisk.HIGH
                     obj.optString("risk", "low").equals("high", ignoreCase = true) -> ActionRisk.HIGH
                     obj.optString("risk", "low").equals("medium", ignoreCase = true) -> ActionRisk.MEDIUM
                     else -> ActionRisk.LOW
                 }
 
-                val label = obj.optString("label", "").trim().ifBlank {
-                    "${type.replace('_', ' ').replaceFirstChar { it.uppercase() }} $target".trim()
+                val permissionReq = obj.optString("permission_required", "").trim().ifBlank {
+                    inferPermissionForAction(type)
                 }
 
                 rawActions.add(
@@ -223,19 +242,19 @@ object TaskPlanValidator {
                         value = value,
                         label = label,
                         dependsOn = deps.distinct(),
-                        risk = risk
+                        risk = risk,
+                        permissionRequired = permissionReq
                     )
                 )
             }
         }
 
-        // Remove dangling dependencies referencing non-existent action IDs
         val validIds = rawActions.map { it.id }.toSet()
         val sanitizedActions = rawActions.map { action ->
             action.copy(dependsOn = action.dependsOn.filter { it in validIds })
         }
 
-        if (intent != "conversation" && sanitizedActions.isEmpty() && reply.isBlank()) {
+        if (intent != "conversation" && intent != "clarification_needed" && sanitizedActions.isEmpty() && reply.isBlank() && clarification.isBlank()) {
             throw MalformedAiPlanException("AI returned neither executable actions nor a reply.")
         }
 
@@ -243,11 +262,13 @@ object TaskPlanValidator {
             taskPlan = TaskPlan(
                 taskId = "task_${UUID.randomUUID().toString().take(8)}",
                 intent = intent,
-                summary = reply,
-                actions = sanitizedActions
+                summary = reply.ifBlank { clarification },
+                actions = sanitizedActions,
+                clarificationQuestion = clarification
             ),
-            assistantReply = reply,
-            detectedLanguage = lang
+            assistantReply = reply.ifBlank { clarification },
+            detectedLanguage = lang,
+            clarificationQuestion = clarification
         )
     }
 
@@ -256,7 +277,7 @@ object TaskPlanValidator {
             throw MalformedAiPlanException("Vision model returned an empty analysis.")
         }
         val root = try {
-            JSONObject(jsonString.trim())
+            JSONObject(extractJsonObject(jsonString))
         } catch (e: JSONException) {
             throw MalformedAiPlanException("Vision model returned malformed JSON.", e)
         }
@@ -276,157 +297,57 @@ object TaskPlanValidator {
             redactedSensitiveFields = true
         )
     }
+
+    private fun extractJsonObject(raw: String): String {
+        val trimmed = raw.trim()
+            .removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+            .removeSuffix("```").trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        return if (start >= 0 && end > start) trimmed.substring(start, end + 1) else trimmed
+    }
+
+    private fun inferPermissionForAction(type: String): String = when (type) {
+        "click_element", "long_press_element", "type_text", "scroll_down", "scroll_up",
+        "swipe_left", "swipe_right", "swipe_up", "swipe_down", "press_back", "go_home",
+        "open_recents", "open_notifications", "open_quick_settings", "inspect_screen_elements" -> "accessibility"
+        "open_camera" -> "camera"
+        "set_brightness" -> "write_settings"
+        "analyze_screen" -> "media_projection"
+        else -> "none"
+    }
 }
 
-class HumeraAiEngine {
-
-    private val taskPlanSchema = Schema.obj(
-        properties = mapOf(
-            "intent" to Schema.string(description = "Primary intent: conversation, single_action, or multi_action"),
-            "assistant_reply" to Schema.string(description = "Natural concise spoken reply matching the user's language (English, Hindi, or Bengali)"),
-            "detected_language" to Schema.string(description = "Detected language code: EN, HI, or BN"),
-            "actions" to Schema.array(
-                description = "Ordered list of up to 10 Android actions to execute. Empty list if pure conversation.",
-                items = Schema.obj(
-                    properties = mapOf(
-                        "id" to Schema.string(description = "Unique action id like action_1"),
-                        "type" to Schema.enumeration(
-                            values = TaskPlanValidator.ALLOWED_ACTION_TYPES.toList(),
-                            description = "Supported Android action type"
-                        ),
-                        "target" to Schema.string(description = "App name, UI element label, search query, or setting name"),
-                        "value" to Schema.string(description = "Optional value such as volume percentage (0-100), on/off, or text to type"),
-                        "label" to Schema.string(description = "Short human-readable step title"),
-                        "depends_on" to Schema.array(items = Schema.string(), description = "Action IDs that must finish before this step"),
-                        "risk" to Schema.enumeration(values = listOf("low", "medium", "high"), description = "Risk level; high requires explicit confirmation")
-                    ),
-                    optionalProperties = listOf("value", "depends_on")
-                )
-            )
-        )
+/**
+ * Centralized AI orchestrator supporting Gemini Developer API, Groq, and OpenAI-compatible / Backend Proxy
+ * providers with Keystore-encrypted multi-key rotation, quota protection, exponential retry, and token tracking.
+ */
+class HumeraAiEngine(
+    private val keyManager: ApiKeyManager,
+    private val clients: Map<AiProviderType, AiProviderClient> = mapOf(
+        AiProviderType.GEMINI to GeminiRestClient(),
+        AiProviderType.GROQ to OpenAiCompatibleRestClient(AiProviderType.GROQ),
+        AiProviderType.OPENAI_COMPATIBLE to OpenAiCompatibleRestClient(AiProviderType.OPENAI_COMPATIBLE)
     )
+) {
 
-    private val screenVisionSchema = Schema.obj(
-        properties = mapOf(
-            "app_name" to Schema.string(description = "Identifiable Android app or screen title"),
-            "summary" to Schema.string(description = "Clear concise description of what is visible on screen"),
-            "visible_elements" to Schema.array(
-                items = Schema.string(),
-                description = "Key visible buttons, input fields, text items, or dialogs"
-            ),
-            "suggested_action" to Schema.string(description = "Helpful next action Humera can perform or answer to the user query")
-        )
-    )
-
-    private fun buildSystemInstruction(
-        settings: HumeraSettings,
-        memories: List<MemoryItemEntity>
-    ): Content {
-        val lengthGuidance = when (settings.responseLength) {
-            "Concise" -> "Keep replies ultra-brief (1-2 sentences) optimized for fast voice playback."
-            "Detailed" -> "Provide thorough, structured explanations while staying clear and conversational."
-            else -> "Keep replies clear, natural, and conversational (2-4 sentences unless more detail is needed)."
-        }
-        val languageGuidance = when (settings.assistantLanguage) {
-            "Hindi" -> "Respond primarily in natural Hindi (Devanagari or Hinglish as appropriate)."
-            "Bengali" -> "Respond primarily in natural Bengali."
-            "English" -> "Respond in natural English."
-            else -> "Automatically detect and mirror the user's language (English, Hindi/Hinglish, or Bengali)."
-        }
-        val memoryBlock = if (settings.memoryEnabled && settings.personalizationEnabled && memories.isNotEmpty()) {
-            val formatted = memories.take(12).joinToString("\n") { "- ${it.keyLabel}: ${it.valueText}" }
-            "\nUser-approved personalization memory:\n$formatted"
-        } else ""
-        val userNameNote = if (settings.preferredUserName.isNotBlank()) {
-            "\nUser's preferred name: ${settings.preferredUserName}."
-        } else ""
-
-        return content {
-            text(
-                """
-                You are Humera, an advanced futuristic Android personal AI operating assistant.
-                Be intelligent, warm, concise, and technically honest about Android permissions and capabilities.
-                Never pretend an OS-restricted setting was silently changed when Android requires user confirmation.
-                $lengthGuidance
-                $languageGuidance$userNameNote$memoryBlock
-                """.trimIndent()
-            )
-        }
-    }
-
-    private fun createChatModel(
-        modelName: String,
-        settings: HumeraSettings,
-        memories: List<MemoryItemEntity>
-    ): GenerativeModel {
-        val validModel = HumeraModelConfig.sanitizeModelName(modelName)
-        val level = HumeraModelConfig.thinkingLevelForModel(validModel)
-        return Firebase.ai.generativeModel(
-            modelName = validModel,
-            systemInstruction = buildSystemInstruction(settings, memories),
-            generationConfig = generationConfig {
-                temperature = settings.creativity.coerceIn(0.1f, 1.0f)
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
-                }
-            }
+    fun clientFor(provider: AiProviderType): AiProviderClient {
+        return clients[provider] ?: throw AiProviderException(
+            AiErrorKind.UNSUPPORTED_OPERATION,
+            message = "No REST client registered for ${provider.displayName}."
         )
     }
 
-    private fun createPlannerModel(modelName: String, maxTasks: Int): GenerativeModel {
-        val validModel = HumeraModelConfig.sanitizeModelName(modelName)
-        val level = HumeraModelConfig.thinkingLevelForModel(validModel)
-        val capped = maxTasks.coerceIn(1, 10)
-        return Firebase.ai.generativeModel(
-            modelName = validModel,
-            systemInstruction = content {
-                text(
-                    """
-                    You are Humera's Android Multi-Command Intent Parser and Task Planner.
-                    Analyze the user's natural language request (English, Hindi, Hinglish, or Bengali).
-                    If the user is just chatting or asking a general question (not controlling the phone), return intent="conversation", an empty actions array [], and a helpful assistant_reply.
-                    If the user asks to perform one or more Android actions, decompose into up to $capped ordered actions using ONLY the allowed action types.
-                    Mark UI-dependent steps with depends_on pointing to prerequisite step IDs so UI steps run sequentially and never create cycles.
-                    Mark send_message_draft or make_call_confirm as risk="high" so Humera asks for confirmation first.
-                    """.trimIndent()
-                )
-            },
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = taskPlanSchema
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
-                }
-            }
+    suspend fun validateStoredKey(keyId: Long): KeyValidationResult {
+        val resolved = keyManager.decryptKeyById(keyId)
+            ?: return KeyValidationResult(false, "Unable to decrypt stored key.")
+        val result = clientFor(resolved.provider).validateApiKey(
+            apiKey = resolved.rawKey,
+            customBaseUrl = resolved.customBaseUrl.ifBlank { null }
         )
+        keyManager.markValidationResult(keyId, result.isValid, result.message)
+        return result
     }
-
-    private fun createVisionModel(modelName: String): GenerativeModel {
-        val validModel = HumeraModelConfig.sanitizeModelName(modelName)
-        val level = HumeraModelConfig.thinkingLevelForModel(validModel)
-        return Firebase.ai.generativeModel(
-            modelName = validModel,
-            systemInstruction = content {
-                text(
-                    "You are Humera's Vision & Screen Understanding Engine. Analyze the supplied image accurately. Never expose or repeat passwords, OTP codes, or sensitive banking credentials."
-                )
-            },
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = screenVisionSchema
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
-                }
-            }
-        )
-    }
-
-    private val defaultPrimaryPlanner by lazy { createPlannerModel(HumeraModelConfig.PRIMARY_MODEL, 10) }
-    private val fallbackPlanner by lazy { createPlannerModel(HumeraModelConfig.FALLBACK_MODEL, 10) }
-    private val primaryVisionModel by lazy { createVisionModel(HumeraModelConfig.PRIMARY_MODEL) }
-    private val fallbackVisionModel by lazy { createVisionModel(HumeraModelConfig.FALLBACK_MODEL) }
 
     suspend fun streamConversation(
         userMessage: String,
@@ -434,30 +355,35 @@ class HumeraAiEngine {
         settings: HumeraSettings,
         memories: List<MemoryItemEntity>,
         onPartialResponse: (String) -> Unit
-    ): String {
-        val primaryName = HumeraModelConfig.sanitizeModelName(settings.selectedModel)
-        val primary = createChatModel(primaryName, settings, memories)
-        val fallback = createChatModel(HumeraModelConfig.FALLBACK_MODEL, settings, memories)
-
-        val chatHistory = historyEntities
+    ): AiCompletionResult {
+        val provider = AiProviderType.fromId(settings.selectedProvider)
+        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
+        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
+        val systemPrompt = HumeraSystemPrompts.buildConversationSystemPrompt(settings, memories)
+        val history = historyEntities
             .filter { it.role == "user" || it.role == "assistant" }
             .takeLast(14)
-            .map { msg ->
-                val role = if (msg.role == "user") "user" else "model"
-                content(role) { text(msg.content) }
-            }
+            .map { AiTurn(role = it.role, text = it.content) }
 
-        return AiFailoverRunner.executeWithFailover(primary, fallback) { model ->
-            val chat = model.startChat(history = chatHistory)
-            val buffer = StringBuilder()
-            chat.sendMessageStream(userMessage).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                    onPartialResponse(buffer.toString())
-                }
-            }
-            buffer.toString().trim()
+        return executeAcrossKeyPool(
+            provider = provider,
+            primaryModel = primaryModel,
+            fallbackModel = fallbackModel
+        ) { client, resolvedKey, modelToUse ->
+            val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
+            client.streamChat(
+                request = AiChatRequest(
+                    model = modelToUse,
+                    systemInstruction = systemPrompt,
+                    history = history,
+                    userMessage = userMessage,
+                    temperature = settings.creativity,
+                    maxOutputTokens = settings.maxOutputTokens,
+                    customBaseUrl = effectiveBaseUrl
+                ),
+                apiKey = resolvedKey.rawKey,
+                onPartial = onPartialResponse
+            )
         }
     }
 
@@ -466,68 +392,176 @@ class HumeraAiEngine {
         settings: HumeraSettings,
         knownAppAliases: Map<String, String>
     ): TaskPlanValidator.ParsedCommandPlan {
+        val provider = AiProviderType.fromId(settings.selectedProvider)
+        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
+        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
+        val systemPrompt = HumeraSystemPrompts.buildActionPlannerSystemPrompt(
+            settings = settings,
+            maxTasks = settings.maxTaskCount,
+            allowedActionTypes = TaskPlanValidator.ALLOWED_ACTION_TYPES
+        )
         val aliasContext = if (knownAppAliases.isNotEmpty()) {
             "\nKnown custom voice app aliases: " +
                 knownAppAliases.entries.joinToString(", ") { "${it.key} -> ${it.value}" }
         } else ""
-        val plannerPrompt = "User request: $userPrompt$aliasContext"
+        val prompt = "User request: $userPrompt$aliasContext"
 
-        val validPrimary = HumeraModelConfig.sanitizeModelName(settings.selectedModel)
-        val primary = if (validPrimary == HumeraModelConfig.PRIMARY_MODEL && settings.maxTaskCount == 10) {
-            defaultPrimaryPlanner
-        } else {
-            createPlannerModel(validPrimary, settings.maxTaskCount)
+        val result = executeAcrossKeyPool(
+            provider = provider,
+            primaryModel = primaryModel,
+            fallbackModel = fallbackModel
+        ) { client, resolvedKey, modelToUse ->
+            val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
+            client.generateStructuredJson(
+                request = AiJsonRequest(
+                    model = modelToUse,
+                    systemInstruction = systemPrompt,
+                    prompt = prompt,
+                    temperature = 0.2f,
+                    maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
+                    customBaseUrl = effectiveBaseUrl
+                ),
+                apiKey = resolvedKey.rawKey
+            )
         }
 
-        val jsonString = AiFailoverRunner.executeWithFailover(primary, fallbackPlanner) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(plannerPrompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
-            }
-            buffer.toString()
-        }
-
-        return TaskPlanValidator.parseCommandPlanJson(jsonString, settings.maxTaskCount)
+        return TaskPlanValidator.parseCommandPlanJson(result.text, settings.maxTaskCount)
     }
 
     suspend fun analyzeImage(
         bitmap: Bitmap,
         instruction: String,
+        settings: HumeraSettings,
         accessibilityHierarchyContext: String = ""
     ): ScreenAnalysisResult {
         if (bitmap.isRecycled) {
             throw IllegalArgumentException("Captured image buffer was recycled before analysis.")
         }
+        val provider = AiProviderType.fromId(settings.selectedProvider)
+        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
+        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
         val scaled = scaleBitmapForVision(bitmap)
         val createdCopy = scaled !== bitmap
+
         try {
-            val promptContent = content {
-                image(scaled)
-                text(
-                    buildString {
-                        append(instruction)
-                        if (accessibilityHierarchyContext.isNotBlank()) {
-                            append("\nVisible accessibility UI summary (sensitive fields already redacted):\n")
-                            append(accessibilityHierarchyContext.take(1500))
-                        }
-                    }
+            val fullPrompt = buildString {
+                append(instruction)
+                if (accessibilityHierarchyContext.isNotBlank()) {
+                    append("\nVisible accessibility UI summary (sensitive fields redacted):\n")
+                    append(accessibilityHierarchyContext.take(1500))
+                }
+            }
+            val result = executeAcrossKeyPool(
+                provider = provider,
+                primaryModel = primaryModel,
+                fallbackModel = fallbackModel
+            ) { client, resolvedKey, modelToUse ->
+                val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
+                client.analyzeVision(
+                    request = AiVisionRequest(
+                        model = modelToUse,
+                        systemInstruction = HumeraSystemPrompts.buildVisionSystemPrompt(),
+                        prompt = fullPrompt,
+                        bitmap = scaled,
+                        temperature = 0.3f,
+                        maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
+                        customBaseUrl = effectiveBaseUrl
+                    ),
+                    apiKey = resolvedKey.rawKey
                 )
             }
-
-            val jsonString = AiFailoverRunner.executeWithFailover(primaryVisionModel, fallbackVisionModel) { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(promptContent).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
-                }
-                buffer.toString()
-            }
-
-            return TaskPlanValidator.parseVisionAnalysisJson(jsonString)
+            return TaskPlanValidator.parseVisionAnalysisJson(result.text)
         } finally {
             if (createdCopy && !scaled.isRecycled) {
                 scaled.recycle()
             }
         }
+    }
+
+    /**
+     * Rotates through eligible enabled API keys for [provider], applying cooldowns/quota locks on failures,
+     * retrying transient errors with exponential backoff, and falling back to [fallbackModel] when needed.
+     */
+    internal suspend fun executeAcrossKeyPool(
+        provider: AiProviderType,
+        primaryModel: String,
+        fallbackModel: String,
+        timeoutMs: Long = HumeraModelConfig.PRIMARY_TIMEOUT_MS,
+        invoke: suspend (AiProviderClient, ResolvedApiKey, String) -> AiCompletionResult
+    ): AiCompletionResult {
+        val client = clientFor(provider)
+        val eligibleKeys = keyManager.getEligibleKeysForRotation(provider)
+        if (eligibleKeys.isEmpty()) {
+            val totalConfigured = keyManager.countAllKeys(provider)
+            val msg = if (totalConfigured == 0) {
+                "No ${provider.displayName} API key configured. Open Settings -> API Keys to add a key, or enable Offline Mode."
+            } else {
+                "All $totalConfigured ${provider.displayName} API key(s) are currently disabled, quota-exhausted, or in cooldown. Review Settings -> API Keys."
+            }
+            throw AiProviderException(AiErrorKind.NO_ACTIVE_KEYS, message = msg)
+        }
+
+        var lastError: Throwable? = null
+        val modelsToTry = listOf(primaryModel, fallbackModel).distinct()
+
+        for ((keyIndex, key) in eligibleKeys.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            var keyFailedPermanentlyOrQuota = false
+
+            for (model in modelsToTry) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val result = withTimeout(timeoutMs) {
+                        invoke(client, key, model)
+                    }
+                    keyManager.recordSuccess(
+                        keyId = key.id,
+                        provider = provider,
+                        model = result.modelUsed,
+                        promptTokens = result.tokenUsage.promptTokens,
+                        completionTokens = result.tokenUsage.completionTokens
+                    )
+                    return result.copy(keyLabelUsed = key.label)
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = AiProviderException(AiErrorKind.TIMEOUT, message = "AI request timed out on $model.", cause = e)
+                    keyManager.recordFailure(key.id, AiErrorKind.TIMEOUT, "Request timed out on $model")
+                    delay(250L)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: AiProviderException) {
+                    lastError = e
+                    keyManager.recordFailure(key.id, e.kind, e.message)
+                    when (e.kind) {
+                        AiErrorKind.QUOTA_EXCEEDED,
+                        AiErrorKind.RATE_LIMITED,
+                        AiErrorKind.INVALID_API_KEY -> {
+                            // Immediately rotate to next healthy key instead of hammering this key
+                            keyFailedPermanentlyOrQuota = true
+                            break
+                        }
+                        AiErrorKind.NETWORK_UNAVAILABLE -> {
+                            // Offline / DNS failure won't be fixed by rotating keys
+                            throw e
+                        }
+                        AiErrorKind.SERVER_ERROR, AiErrorKind.TIMEOUT -> {
+                            delay((300L * (keyIndex + 1)).coerceAtMost(1500L))
+                        }
+                        else -> {
+                            // Bad request / malformed response on primary model -> try fallback model once
+                            if (model == modelsToTry.last()) throw e
+                        }
+                    }
+                }
+            }
+
+            if (keyFailedPermanentlyOrQuota && keyIndex < eligibleKeys.lastIndex) {
+                Log.w(TAG, "Rotating away from key '${key.label}' (${key.maskedKey}) to next healthy key")
+                delay(150L)
+            }
+        }
+
+        throw (lastError ?: AiProviderException(AiErrorKind.SERVER_ERROR, message = "All configured AI keys failed."))
     }
 
     private fun scaleBitmapForVision(source: Bitmap, maxDimension: Int = 1024): Bitmap {

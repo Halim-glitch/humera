@@ -67,7 +67,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.core.security.configureAppCheck
 import com.example.service.HumeraForegroundService
 import com.example.ui.HumeraViewModel
 import com.example.ui.automation.AutomationScreen
@@ -108,9 +107,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // STEP 1: Mandatory Firebase App Check wiring BEFORE Compose UI or ViewModels
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
         consumeLaunchExtras(intent)
@@ -187,10 +183,25 @@ private fun HumeraRootApp(
     val isScreenProjectionActive by vm.isScreenProjectionActive.collectAsStateWithLifecycle()
     val isForegroundServiceRunning by vm.isForegroundServiceRunning.collectAsStateWithLifecycle()
     val isWakeStandbyActive by vm.isWakeStandbyActive.collectAsStateWithLifecycle()
+    val wakeStatusMessage by vm.wakeStatusMessage.collectAsStateWithLifecycle()
+    val enrolledWakeTemplateCount by vm.enrolledWakeTemplateCount.collectAsStateWithLifecycle()
+    val isEnrollingWakeWord by vm.isEnrollingWakeWord.collectAsStateWithLifecycle()
+    val wakeEnrollmentBanner by vm.wakeEnrollmentBanner.collectAsStateWithLifecycle()
+    val apiKeys by vm.apiKeys.collectAsStateWithLifecycle()
+    val totalTokensUsed by vm.totalTokensUsed.collectAsStateWithLifecycle()
+    val validatingKeyId by vm.validatingKeyId.collectAsStateWithLifecycle()
+    val keyValidationBanner by vm.keyValidationBanner.collectAsStateWithLifecycle()
+    val exportedDataJson by vm.exportedDataJson.collectAsStateWithLifecycle()
     val showCameraOverlay by vm.showCameraOverlay.collectAsStateWithLifecycle()
     val isVisionAnalyzing by vm.isVisionAnalyzing.collectAsStateWithLifecycle()
     val latestVisionResult by vm.latestVisionResult.collectAsStateWithLifecycle()
     val visionError by vm.visionError.collectAsStateWithLifecycle()
+
+    val nowMs = System.currentTimeMillis()
+    val healthyKeyCount = apiKeys.count {
+        it.provider.equals(settings.selectedProvider, ignoreCase = true) &&
+            it.isEnabled && !it.isQuotaExhausted && it.cooldownUntilMs <= nowMs
+    }
 
     // Runtime permission launchers
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -321,6 +332,8 @@ private fun HumeraRootApp(
                         settings = settings,
                         hasMicPermission = vm.permissionTracker.hasMicrophonePermission(),
                         isScreenProjectionActive = isScreenProjectionActive,
+                        isWakeStandbyActive = isWakeStandbyActive,
+                        healthyKeyCount = healthyKeyCount,
                         recentMessages = messages,
                         taskState = taskState,
                         onTapCore = { triggerMicWithPermissionCheck() },
@@ -384,10 +397,21 @@ private fun HumeraRootApp(
 
                     HumeraTab.SETTINGS -> SettingsScreen(
                         settings = settings,
+                        telemetry = telemetry,
                         permissions = permissions,
                         memories = memories,
+                        apiKeys = apiKeys,
+                        totalTokensUsed = totalTokensUsed,
+                        validatingKeyId = validatingKeyId,
+                        keyValidationBanner = keyValidationBanner,
+                        isAccessibilityConnected = isAccessibilityConnected,
                         isForegroundServiceRunning = isForegroundServiceRunning,
                         isWakeStandbyActive = isWakeStandbyActive,
+                        wakeStatusMessage = wakeStatusMessage,
+                        enrolledWakeTemplateCount = enrolledWakeTemplateCount,
+                        isEnrollingWakeWord = isEnrollingWakeWord,
+                        wakeEnrollmentBanner = wakeEnrollmentBanner,
+                        exportedDataJson = exportedDataJson,
                         onUpdateSettings = { vm.updateSettings(it) },
                         onToggleFloatingBubble = { vm.setFloatingBubbleEnabled(it) },
                         onToggleVoiceActivation = { enabled ->
@@ -397,6 +421,21 @@ private fun HumeraRootApp(
                                 vm.setVoiceActivationEnabled(enabled)
                             }
                         },
+                        onEnrollWakeWordSample = {
+                            if (!vm.permissionTracker.hasMicrophonePermission()) {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                vm.enrollOfflineWakeWordSample()
+                            }
+                        },
+                        onClearWakeTemplates = { vm.clearOfflineWakeTemplates() },
+                        onAddApiKey = { provider, label, rawKey, customUrl ->
+                            vm.addApiKey(provider, label, rawKey, customUrl)
+                        },
+                        onDeleteApiKey = { vm.deleteApiKey(it) },
+                        onSetApiKeyEnabled = { id, enabled -> vm.setApiKeyEnabled(id, enabled) },
+                        onValidateApiKey = { vm.validateApiKey(it) },
+                        onResetApiKeyHealth = { vm.resetApiKeyHealth(it) },
                         onPermissionAction = { permId ->
                             when (permId) {
                                 "microphone" -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -420,7 +459,11 @@ private fun HumeraRootApp(
                         },
                         onAddMemory = { cat, key, value -> vm.addOrUpdateMemory(cat, key, value) },
                         onDeleteMemory = { vm.deleteMemory(it) },
-                        onClearConversations = { vm.clearAllConversations() }
+                        onClearConversations = { vm.clearAllConversations() },
+                        onSetRetentionDays = { vm.setDataRetentionDays(it) },
+                        onExportData = { vm.exportSafeLocalData() },
+                        onDismissExport = { vm.dismissExportedJson() },
+                        onClearAllLocalData = { vm.clearAllLocalData() }
                     )
                 }
             }

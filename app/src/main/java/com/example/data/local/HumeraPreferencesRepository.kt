@@ -10,6 +10,8 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.ai.gemini.HumeraModelConfig
+import com.example.ai.provider.AiProviderType
 import com.example.domain.models.HumeraSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -19,9 +21,14 @@ private val Context.humeraDataStore: DataStore<Preferences> by preferencesDataSt
 class HumeraPreferencesRepository(private val context: Context) {
 
     private object Keys {
+        val SELECTED_PROVIDER = stringPreferencesKey("selected_provider")
         val SELECTED_MODEL = stringPreferencesKey("selected_model")
+        val CUSTOM_PROVIDER_BASE_URL = stringPreferencesKey("custom_provider_base_url")
         val CREATIVITY = floatPreferencesKey("creativity")
+        val MAX_OUTPUT_TOKENS = intPreferencesKey("max_output_tokens")
         val RESPONSE_LENGTH = stringPreferencesKey("response_length")
+        val PERSONALITY_PRESET = stringPreferencesKey("personality_preset")
+        val CUSTOM_SYSTEM_PROMPT = stringPreferencesKey("custom_system_prompt")
         val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
 
         val WAKE_PHRASE = stringPreferencesKey("wake_phrase")
@@ -30,6 +37,7 @@ class HumeraPreferencesRepository(private val context: Context) {
         val SPEAKING_SPEED = floatPreferencesKey("speaking_speed")
         val SPEAKING_VOLUME = floatPreferencesKey("speaking_volume")
         val VOICE_ACTIVATION = booleanPreferencesKey("voice_activation")
+        val CONTINUOUS_CONVERSATION = booleanPreferencesKey("continuous_conversation")
         val NOISE_SUPPRESSION = booleanPreferencesKey("noise_suppression")
         val INTERRUPT_MODE = booleanPreferencesKey("interrupt_mode")
 
@@ -54,16 +62,26 @@ class HumeraPreferencesRepository(private val context: Context) {
         val CAMERA_ALLOWED = booleanPreferencesKey("camera_allowed")
         val PERSONALIZATION = booleanPreferencesKey("personalization")
         val PREFERRED_USER_NAME = stringPreferencesKey("preferred_user_name")
+        val DATA_RETENTION_DAYS = intPreferencesKey("data_retention_days")
 
         val FAVORITE_PACKAGES = stringSetPreferencesKey("favorite_packages")
-        val APP_ALIASES = stringSetPreferencesKey("app_aliases") // format: "alias=packageName"
+        val APP_ALIASES = stringSetPreferencesKey("app_aliases")
     }
 
-    val settingsFlow: Flow<HumeraSettings> = context.humeraDataStore.data.map { prefs ->
-        HumeraSettings(
-            selectedModel = prefs[Keys.SELECTED_MODEL] ?: "gemini-4-hydrogen",
+    private fun decodeSettings(prefs: Preferences): HumeraSettings {
+        val providerId = prefs[Keys.SELECTED_PROVIDER] ?: AiProviderType.GEMINI.id
+        val provider = AiProviderType.fromId(providerId)
+        val rawModel = prefs[Keys.SELECTED_MODEL] ?: provider.defaultModel
+        val sanitizedModel = HumeraModelConfig.resolveModel(provider, rawModel)
+        return HumeraSettings(
+            selectedProvider = provider.id,
+            selectedModel = sanitizedModel,
+            customProviderBaseUrl = prefs[Keys.CUSTOM_PROVIDER_BASE_URL] ?: "",
             creativity = prefs[Keys.CREATIVITY] ?: 0.7f,
+            maxOutputTokens = prefs[Keys.MAX_OUTPUT_TOKENS] ?: 2048,
             responseLength = prefs[Keys.RESPONSE_LENGTH] ?: "Balanced",
+            personalityPreset = prefs[Keys.PERSONALITY_PRESET] ?: "Jarvis Precision",
+            customSystemPrompt = prefs[Keys.CUSTOM_SYSTEM_PROMPT] ?: "",
             memoryEnabled = prefs[Keys.MEMORY_ENABLED] ?: true,
             wakePhrase = prefs[Keys.WAKE_PHRASE] ?: "Hey Humera",
             wakeSensitivity = prefs[Keys.WAKE_SENSITIVITY] ?: 0.7f,
@@ -71,6 +89,7 @@ class HumeraPreferencesRepository(private val context: Context) {
             speakingSpeed = prefs[Keys.SPEAKING_SPEED] ?: 1.05f,
             speakingVolume = prefs[Keys.SPEAKING_VOLUME] ?: 0.9f,
             voiceActivationEnabled = prefs[Keys.VOICE_ACTIVATION] ?: false,
+            continuousConversationEnabled = prefs[Keys.CONTINUOUS_CONVERSATION] ?: false,
             noiseSuppressionEnabled = prefs[Keys.NOISE_SUPPRESSION] ?: true,
             interruptModeEnabled = prefs[Keys.INTERRUPT_MODE] ?: true,
             floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
@@ -91,9 +110,12 @@ class HumeraPreferencesRepository(private val context: Context) {
             microphoneAllowed = prefs[Keys.MIC_ALLOWED] ?: true,
             cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
             personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
-            preferredUserName = prefs[Keys.PREFERRED_USER_NAME] ?: ""
+            preferredUserName = prefs[Keys.PREFERRED_USER_NAME] ?: "",
+            dataRetentionDays = prefs[Keys.DATA_RETENTION_DAYS] ?: 30
         )
     }
+
+    val settingsFlow: Flow<HumeraSettings> = context.humeraDataStore.data.map(::decodeSettings)
 
     val favoritePackagesFlow: Flow<Set<String>> = context.humeraDataStore.data.map { prefs ->
         prefs[Keys.FAVORITE_PACKAGES] ?: emptySet()
@@ -110,43 +132,16 @@ class HumeraPreferencesRepository(private val context: Context) {
 
     suspend fun updateSettings(transform: (HumeraSettings) -> HumeraSettings) {
         context.humeraDataStore.edit { prefs ->
-            val current = HumeraSettings(
-                selectedModel = prefs[Keys.SELECTED_MODEL] ?: "gemini-4-hydrogen",
-                creativity = prefs[Keys.CREATIVITY] ?: 0.7f,
-                responseLength = prefs[Keys.RESPONSE_LENGTH] ?: "Balanced",
-                memoryEnabled = prefs[Keys.MEMORY_ENABLED] ?: true,
-                wakePhrase = prefs[Keys.WAKE_PHRASE] ?: "Hey Humera",
-                wakeSensitivity = prefs[Keys.WAKE_SENSITIVITY] ?: 0.7f,
-                assistantLanguage = prefs[Keys.ASSISTANT_LANGUAGE] ?: "Auto",
-                speakingSpeed = prefs[Keys.SPEAKING_SPEED] ?: 1.05f,
-                speakingVolume = prefs[Keys.SPEAKING_VOLUME] ?: 0.9f,
-                voiceActivationEnabled = prefs[Keys.VOICE_ACTIVATION] ?: false,
-                noiseSuppressionEnabled = prefs[Keys.NOISE_SUPPRESSION] ?: true,
-                interruptModeEnabled = prefs[Keys.INTERRUPT_MODE] ?: true,
-                floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
-                bubbleSizeDp = prefs[Keys.BUBBLE_SIZE] ?: 64f,
-                bubbleAlpha = prefs[Keys.BUBBLE_ALPHA] ?: 0.92f,
-                animationSpeed = prefs[Keys.ANIMATION_SPEED] ?: 1.0f,
-                edgeSnappingEnabled = prefs[Keys.EDGE_SNAPPING] ?: true,
-                idleAnimationEnabled = prefs[Keys.IDLE_ANIMATION] ?: true,
-                bubblePosX = prefs[Keys.BUBBLE_POS_X] ?: 24,
-                bubblePosY = prefs[Keys.BUBBLE_POS_Y] ?: 360,
-                maxConcurrentApiRequests = prefs[Keys.MAX_CONCURRENT_API] ?: 3,
-                maxTaskCount = prefs[Keys.MAX_TASK_COUNT] ?: 10,
-                actionTimeoutSeconds = prefs[Keys.ACTION_TIMEOUT_SEC] ?: 15,
-                retryCount = prefs[Keys.RETRY_COUNT] ?: 1,
-                confirmSensitiveActions = prefs[Keys.CONFIRM_SENSITIVE] ?: true,
-                localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: false,
-                screenSharingEnabled = prefs[Keys.SCREEN_SHARING] ?: false,
-                microphoneAllowed = prefs[Keys.MIC_ALLOWED] ?: true,
-                cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
-                personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
-                preferredUserName = prefs[Keys.PREFERRED_USER_NAME] ?: ""
-            )
+            val current = decodeSettings(prefs)
             val updated = transform(current)
+            prefs[Keys.SELECTED_PROVIDER] = updated.selectedProvider
             prefs[Keys.SELECTED_MODEL] = updated.selectedModel
+            prefs[Keys.CUSTOM_PROVIDER_BASE_URL] = updated.customProviderBaseUrl
             prefs[Keys.CREATIVITY] = updated.creativity
+            prefs[Keys.MAX_OUTPUT_TOKENS] = updated.maxOutputTokens
             prefs[Keys.RESPONSE_LENGTH] = updated.responseLength
+            prefs[Keys.PERSONALITY_PRESET] = updated.personalityPreset
+            prefs[Keys.CUSTOM_SYSTEM_PROMPT] = updated.customSystemPrompt
             prefs[Keys.MEMORY_ENABLED] = updated.memoryEnabled
             prefs[Keys.WAKE_PHRASE] = updated.wakePhrase
             prefs[Keys.WAKE_SENSITIVITY] = updated.wakeSensitivity
@@ -154,6 +149,7 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.SPEAKING_SPEED] = updated.speakingSpeed
             prefs[Keys.SPEAKING_VOLUME] = updated.speakingVolume
             prefs[Keys.VOICE_ACTIVATION] = updated.voiceActivationEnabled
+            prefs[Keys.CONTINUOUS_CONVERSATION] = updated.continuousConversationEnabled
             prefs[Keys.NOISE_SUPPRESSION] = updated.noiseSuppressionEnabled
             prefs[Keys.INTERRUPT_MODE] = updated.interruptModeEnabled
             prefs[Keys.FLOATING_BUBBLE] = updated.floatingBubbleEnabled
@@ -175,6 +171,7 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.CAMERA_ALLOWED] = updated.cameraAllowed
             prefs[Keys.PERSONALIZATION] = updated.personalizationEnabled
             prefs[Keys.PREFERRED_USER_NAME] = updated.preferredUserName
+            prefs[Keys.DATA_RETENTION_DAYS] = updated.dataRetentionDays
         }
     }
 
@@ -203,5 +200,9 @@ class HumeraPreferencesRepository(private val context: Context) {
             current.add("$cleanAlias=$packageName")
             prefs[Keys.APP_ALIASES] = current
         }
+    }
+
+    suspend fun clearAllPreferences() {
+        context.humeraDataStore.edit { it.clear() }
     }
 }

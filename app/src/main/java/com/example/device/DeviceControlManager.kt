@@ -1,5 +1,6 @@
 package com.example.device
 
+import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.Settings
@@ -92,6 +94,18 @@ class DeviceControlManager(private val context: Context) {
         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         val volPct = ((curVol.toFloat() / maxVol.toFloat()) * 100f).toInt().coerceIn(0, 100)
 
+        val brightnessRaw = try {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+        } catch (_: Exception) {
+            128
+        }
+        val brightnessPct = ((brightnessRaw.coerceIn(0, 255) / 255f) * 100f).toInt()
+
+        val modelLabel = listOf(Build.MANUFACTURER, Build.MODEL)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .ifBlank { "Android Device" }
+
         return DeviceTelemetry(
             batteryLevel = batteryPct,
             isCharging = isCharging,
@@ -100,9 +114,24 @@ class DeviceControlManager(private val context: Context) {
             availableStorageGb = availGb,
             totalStorageGb = totalGb,
             mediaVolumePercent = volPct,
+            screenBrightnessPercent = brightnessPct,
             isFlashlightOn = flashlightOn,
-            isDeviceLocked = keyguardManager.isKeyguardLocked
+            isDeviceLocked = keyguardManager.isKeyguardLocked,
+            deviceModelLabel = modelLabel
         )
+    }
+
+    fun getDeviceInfoSummary(): String {
+        val t = refreshTelemetry()
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        val ramStr = if (am != null) {
+            am.getMemoryInfo(memInfo)
+            val totalRamGb = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+            String.format("%.1f GB RAM", totalRamGb)
+        } else "RAM unavailable"
+        return "${t.deviceModelLabel} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • $ramStr • " +
+            String.format("%.1f/%.1f GB storage • Battery %d%%", t.availableStorageGb, t.totalStorageGb, t.batteryLevel)
     }
 
     fun setMediaVolumePercent(percent: Int): String {
@@ -112,6 +141,33 @@ class DeviceControlManager(private val context: Context) {
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, AudioManager.FLAG_SHOW_UI)
         refreshTelemetry()
         return "Media volume set to $clamped%."
+    }
+
+    /**
+     * Adjusts screen brightness ONLY if Android WRITE_SETTINGS permission is granted;
+     * otherwise opens Android Display Settings instead of faking a toggle.
+     */
+    fun setScreenBrightnessIfPermitted(percent: Int): Pair<Boolean, String> {
+        val clamped = percent.coerceIn(5, 100)
+        return if (Settings.System.canWrite(context)) {
+            try {
+                val value = ((clamped / 100f) * 255f).toInt().coerceIn(10, 255)
+                Settings.System.putInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+                Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
+                refreshTelemetry()
+                true to "Screen brightness set to $clamped%."
+            } catch (e: Exception) {
+                openDisplaySettings()
+                false to "Unable to write system brightness (${e.localizedMessage}); opened Display Settings."
+            }
+        } else {
+            openDisplaySettings()
+            false to "Modify System Settings permission is not granted. Opened Android Display Settings for manual adjustment."
+        }
     }
 
     fun toggleFlashlight(desiredState: Boolean? = null): String {
@@ -169,7 +225,7 @@ class DeviceControlManager(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
-            "Opened phone dialer for $numberOrName (confirmation required to place call)."
+            "Opened phone dialer for $numberOrName (user confirmation required to place call)."
         } catch (e: Exception) {
             "Could not open dialer: ${e.localizedMessage}"
         }
@@ -210,10 +266,28 @@ class DeviceControlManager(private val context: Context) {
     fun openDisplaySettings() = openSettingsScreen(Settings.ACTION_DISPLAY_SETTINGS)
     fun openSoundSettings() = openSettingsScreen(Settings.ACTION_SOUND_SETTINGS)
     fun openLocationSettings() = openSettingsScreen(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+    fun openAllAppsSettings() = openSettingsScreen(Settings.ACTION_APPLICATION_SETTINGS)
     fun openAccessibilitySettings() = openSettingsScreen(Settings.ACTION_ACCESSIBILITY_SETTINGS)
     fun openNotificationListenerSettings() = openSettingsScreen(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
     fun openBatteryOptimizationSettings() = openSettingsScreen(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
     fun openDefaultAssistantSettings() = openSettingsScreen(Settings.ACTION_VOICE_INPUT_SETTINGS)
+
+    fun openAppNotificationSettings(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                true
+            } catch (_: Exception) {
+                openSettingsScreen(Settings.ACTION_SETTINGS)
+            }
+        } else {
+            openAppDetailsSettings()
+        }
+    }
 
     fun openOverlayPermissionSettings(): Boolean {
         return try {

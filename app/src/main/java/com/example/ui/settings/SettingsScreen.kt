@@ -24,10 +24,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,12 +51,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import com.example.ai.gemini.HumeraModelConfig
+import com.example.ai.provider.AiProviderType
+import com.example.core.database.ApiKeyEntity
 import com.example.core.database.MemoryItemEntity
 import com.example.domain.models.AssistantState
+import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.PermissionStatus
 import com.example.domain.models.PermissionStatusItem
@@ -64,30 +67,52 @@ import com.example.ui.theme.AlertCrimson
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.DeepGlassSurface
 import com.example.ui.theme.ElectricBlue
-import com.example.ui.theme.GlassBorderCyan
 import com.example.ui.theme.GlassBorderSubtle
 import com.example.ui.theme.HoloMint
 import com.example.ui.theme.MutedSlate
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PlasmaViolet
+import com.example.ui.theme.SolarGold
 import com.example.ui.theme.StarlightWhite
 import com.example.voice.audio.WakeWordEngine
 
 @Composable
 fun SettingsScreen(
     settings: HumeraSettings,
+    telemetry: DeviceTelemetry,
     permissions: List<PermissionStatusItem>,
     memories: List<MemoryItemEntity>,
+    apiKeys: List<ApiKeyEntity>,
+    totalTokensUsed: Long,
+    validatingKeyId: Long?,
+    keyValidationBanner: String?,
+    isAccessibilityConnected: Boolean,
     isForegroundServiceRunning: Boolean,
     isWakeStandbyActive: Boolean = false,
+    wakeStatusMessage: String = "",
+    enrolledWakeTemplateCount: Int = 0,
+    isEnrollingWakeWord: Boolean = false,
+    wakeEnrollmentBanner: String? = null,
+    exportedDataJson: String? = null,
     onUpdateSettings: ((HumeraSettings) -> HumeraSettings) -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
     onToggleVoiceActivation: (Boolean) -> Unit = {},
+    onEnrollWakeWordSample: () -> Unit = {},
+    onClearWakeTemplates: () -> Unit = {},
+    onAddApiKey: (AiProviderType, String, String, String) -> Unit = { _, _, _, _ -> },
+    onDeleteApiKey: (Long) -> Unit = {},
+    onSetApiKeyEnabled: (Long, Boolean) -> Unit = { _, _ -> },
+    onValidateApiKey: (Long) -> Unit = {},
+    onResetApiKeyHealth: (Long) -> Unit = {},
     onPermissionAction: (String) -> Unit,
     onAddMemory: (String, String, String) -> Boolean,
     onDeleteMemory: (Long) -> Unit,
-    onClearConversations: () -> Unit
+    onClearConversations: () -> Unit,
+    onSetRetentionDays: (Int) -> Unit = {},
+    onExportData: () -> Unit = {},
+    onDismissExport: () -> Unit = {},
+    onClearAllLocalData: () -> Unit = {}
 ) {
     var previewState by remember { mutableStateOf(AssistantState.IDLE) }
     var newMemKey by remember { mutableStateOf("") }
@@ -95,10 +120,14 @@ fun SettingsScreen(
     var preferredNameDraft by remember(settings.preferredUserName) { mutableStateOf(settings.preferredUserName) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
 
-    val models = HumeraModelConfig.SUPPORTED_MODELS
     val responseLengths = listOf("Concise", "Balanced", "Detailed")
     val wakePhrases = WakeWordEngine.SUPPORTED_WAKE_PHRASES
     val languages = listOf("Auto", "English", "Hindi", "Bengali")
+    val nowMs = System.currentTimeMillis()
+    val healthyKeyCount = apiKeys.count {
+        it.provider.equals(settings.selectedProvider, ignoreCase = true) &&
+            it.isEnabled && !it.isQuotaExhausted && it.cooldownUntilMs <= nowMs
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -112,14 +141,209 @@ fun SettingsScreen(
                 Text("SYSTEM SETTINGS", style = MaterialTheme.typography.headlineMedium, color = StarlightWhite)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Configure Gemini AI, Voice, Floating Orb, Permissions, Privacy & Memory.",
+                    text = "Configure AI Providers, Keystore API Vault, Offline Wake-Word, Floating Orb, Permissions & Privacy.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        // FLOATING LOGO SETTINGS + INTERACTIVE 7-STATE PREVIEW
+        // DEDICATED AI PROVIDER & MULTI-API-KEY VAULT
+        item {
+            ApiKeyManagerSection(
+                settings = settings,
+                apiKeys = apiKeys,
+                totalTokensUsed = totalTokensUsed,
+                validatingKeyId = validatingKeyId,
+                keyValidationBanner = keyValidationBanner,
+                onUpdateSettings = onUpdateSettings,
+                onAddApiKey = onAddApiKey,
+                onDeleteApiKey = onDeleteApiKey,
+                onSetApiKeyEnabled = onSetApiKeyEnabled,
+                onValidateApiKey = onValidateApiKey,
+                onResetApiKeyHealth = onResetApiKeyHealth
+            )
+        }
+
+        // AI RESPONSE TUNING
+        item {
+            HumeraGlassCard {
+                Text("AI RESPONSE PARAMETERS", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+                Spacer(Modifier.height(8.dp))
+                Text("RESPONSE LENGTH", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    responseLengths.forEach { len ->
+                        SelectablePill(
+                            label = len,
+                            selected = settings.responseLength == len,
+                            onClick = { onUpdateSettings { it.copy(responseLength = len) } }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                LabeledSlider(
+                    title = "Temperature (Creativity)",
+                    valueText = String.format("%.2f", settings.creativity),
+                    value = settings.creativity,
+                    range = 0.1f..1.0f,
+                    onChange = { v -> onUpdateSettings { it.copy(creativity = v) } }
+                )
+                LabeledSlider(
+                    title = "Max Output Tokens",
+                    valueText = "${settings.maxOutputTokens}",
+                    value = settings.maxOutputTokens.toFloat(),
+                    range = 256f..4096f,
+                    onChange = { v -> onUpdateSettings { it.copy(maxOutputTokens = ((v.toInt() / 128) * 128).coerceAtLeast(256)) } }
+                )
+                SettingToggleRow(
+                    title = "Conversation Memory",
+                    subtitle = "Include approved memory context in AI replies",
+                    checked = settings.memoryEnabled,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(memoryEnabled = c) } }
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = { showClearHistoryConfirm = true },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Clear Conversation History")
+                }
+            }
+        }
+
+        // VOICE, OFFLINE DSP WAKE-WORD & CONTINUOUS CONVERSATION
+        item {
+            HumeraGlassCard {
+                Text("VOICE & OFFLINE WAKE-WORD DSP", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+                Spacer(Modifier.height(6.dp))
+                SettingToggleRow(
+                    title = "Foreground Offline Wake-Word Standby",
+                    subtitle = if (isWakeStandbyActive) {
+                        "100% local AudioRecord DSP listening for \"${settings.wakePhrase}\" ($wakeStatusMessage)"
+                    } else {
+                        "Runs locally on-device with a visible microphone notification. Stops when force-stopped by Android."
+                    },
+                    checked = settings.voiceActivationEnabled,
+                    onCheckedChange = onToggleVoiceActivation
+                )
+
+                Spacer(Modifier.height(8.dp))
+                Text("WAKE PHRASE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    wakePhrases.forEach { phrase ->
+                        SelectablePill(
+                            label = phrase,
+                            selected = settings.wakePhrase == phrase,
+                            onClick = { onUpdateSettings { it.copy(wakePhrase = phrase) } }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onEnrollWakeWordSample,
+                        enabled = !isEnrollingWakeWord,
+                        colors = ButtonDefaults.buttonColors(containerColor = HoloMint, contentColor = ObsidianVoid),
+                        modifier = Modifier.weight(1f).testTag("enroll_wake_word_button")
+                    ) {
+                        if (isEnrollingWakeWord) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ObsidianVoid)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Recording 1.6s...")
+                        } else {
+                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Enroll Voice Sample ($enrolledWakeTemplateCount)")
+                        }
+                    }
+                    if (enrolledWakeTemplateCount > 0) {
+                        OutlinedButton(
+                            onClick = onClearWakeTemplates,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson)
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+                }
+                if (!wakeEnrollmentBanner.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = wakeEnrollmentBanner,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SolarGold
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text("ASSISTANT LANGUAGE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    languages.forEach { lang ->
+                        SelectablePill(
+                            label = lang,
+                            selected = settings.assistantLanguage == lang,
+                            onClick = { onUpdateSettings { it.copy(assistantLanguage = lang) } }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                LabeledSlider(
+                    title = "Offline Wake Sensitivity",
+                    valueText = "${(settings.wakeSensitivity * 100).toInt()}%",
+                    value = settings.wakeSensitivity,
+                    range = 0.3f..1.0f,
+                    onChange = { v -> onUpdateSettings { it.copy(wakeSensitivity = v) } }
+                )
+                LabeledSlider(
+                    title = "Speaking Speed",
+                    valueText = String.format("%.2fx", settings.speakingSpeed),
+                    value = settings.speakingSpeed,
+                    range = 0.7f..1.6f,
+                    onChange = { v -> onUpdateSettings { it.copy(speakingSpeed = v) } }
+                )
+                LabeledSlider(
+                    title = "Speaking Volume",
+                    valueText = "${(settings.speakingVolume * 100).toInt()}%",
+                    value = settings.speakingVolume,
+                    range = 0.2f..1.0f,
+                    onChange = { v -> onUpdateSettings { it.copy(speakingVolume = v) } }
+                )
+                SettingToggleRow(
+                    title = "Continuous Hands-Free Conversation",
+                    subtitle = "Automatically resume listening right after Humera finishes speaking",
+                    checked = settings.continuousConversationEnabled,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(continuousConversationEnabled = c) } }
+                )
+                SettingToggleRow(
+                    title = "Instant Barge-In Interrupt",
+                    subtitle = "Stop TTS immediately when you tap the core or issue a new command",
+                    checked = settings.interruptModeEnabled,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(interruptModeEnabled = c) } }
+                )
+                SettingToggleRow(
+                    title = "Noise Filtering",
+                    subtitle = "Reduce ambient false triggers during active listening",
+                    checked = settings.noiseSuppressionEnabled,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(noiseSuppressionEnabled = c) } }
+                )
+            }
+        }
+
+        // FLOATING ORB SETTINGS + INTERACTIVE STATE PREVIEW
         item {
             HumeraGlassCard {
                 Row(
@@ -145,8 +369,6 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(12.dp))
-
-                // Interactive live orb state preview
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -268,150 +490,6 @@ fun SettingsScreen(
             }
         }
 
-        // AI ENGINE SETTINGS
-        item {
-            HumeraGlassCard {
-                Text("AI SETTINGS (FIREBASE AI LOGIC)", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Powered by Firebase AI Logic with App Check attestation — no manual Gemini API key required.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = HoloMint
-                )
-                Spacer(Modifier.height(10.dp))
-                Text("PRIMARY GEMINI MODEL", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    models.forEach { m ->
-                        SelectablePill(
-                            label = m,
-                            selected = settings.selectedModel == m,
-                            onClick = { onUpdateSettings { it.copy(selectedModel = m) } }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                Text("RESPONSE LENGTH", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    responseLengths.forEach { len ->
-                        SelectablePill(
-                            label = len,
-                            selected = settings.responseLength == len,
-                            onClick = { onUpdateSettings { it.copy(responseLength = len) } }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                LabeledSlider(
-                    title = "Response Creativity",
-                    valueText = String.format("%.2f", settings.creativity),
-                    value = settings.creativity,
-                    range = 0.1f..1.0f,
-                    onChange = { v -> onUpdateSettings { it.copy(creativity = v) } }
-                )
-                SettingToggleRow(
-                    title = "Conversation Memory",
-                    subtitle = "Include approved memory context in Gemini replies",
-                    checked = settings.memoryEnabled,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(memoryEnabled = c) } }
-                )
-                Spacer(Modifier.height(6.dp))
-                OutlinedButton(
-                    onClick = { showClearHistoryConfirm = true },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Clear All Conversation History")
-                }
-            }
-        }
-
-        // VOICE & WAKE PHRASE SETTINGS
-        item {
-            HumeraGlassCard {
-                Text("VOICE & WAKE PHRASE", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
-                Spacer(Modifier.height(6.dp))
-                SettingToggleRow(
-                    title = "Foreground Wake-Word Standby",
-                    subtitle = if (isWakeStandbyActive) {
-                        "Listening for \"${settings.wakePhrase}\" via active foreground service (stops if force-stopped by Android)"
-                    } else {
-                        "Requires Microphone permission; runs only while Humera's foreground service is active"
-                    },
-                    checked = settings.voiceActivationEnabled,
-                    onCheckedChange = onToggleVoiceActivation
-                )
-                Spacer(Modifier.height(8.dp))
-                Text("WAKE PHRASE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    wakePhrases.forEach { phrase ->
-                        SelectablePill(
-                            label = phrase,
-                            selected = settings.wakePhrase == phrase,
-                            onClick = { onUpdateSettings { it.copy(wakePhrase = phrase) } }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                Text("ASSISTANT LANGUAGE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    languages.forEach { lang ->
-                        SelectablePill(
-                            label = lang,
-                            selected = settings.assistantLanguage == lang,
-                            onClick = { onUpdateSettings { it.copy(assistantLanguage = lang) } }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                LabeledSlider(
-                    title = "Wake Sensitivity",
-                    valueText = "${(settings.wakeSensitivity * 100).toInt()}%",
-                    value = settings.wakeSensitivity,
-                    range = 0.3f..1.0f,
-                    onChange = { v -> onUpdateSettings { it.copy(wakeSensitivity = v) } }
-                )
-                LabeledSlider(
-                    title = "Speaking Speed",
-                    valueText = String.format("%.2fx", settings.speakingSpeed),
-                    value = settings.speakingSpeed,
-                    range = 0.7f..1.6f,
-                    onChange = { v -> onUpdateSettings { it.copy(speakingSpeed = v) } }
-                )
-                LabeledSlider(
-                    title = "Speaking Volume",
-                    valueText = "${(settings.speakingVolume * 100).toInt()}%",
-                    value = settings.speakingVolume,
-                    range = 0.2f..1.0f,
-                    onChange = { v -> onUpdateSettings { it.copy(speakingVolume = v) } }
-                )
-                SettingToggleRow(
-                    title = "Instant Barge-In Interrupt",
-                    subtitle = "Stop TTS immediately when you tap the core or issue a new command",
-                    checked = settings.interruptModeEnabled,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(interruptModeEnabled = c) } }
-                )
-                SettingToggleRow(
-                    title = "Noise Filtering",
-                    subtitle = "Reduce ambient false triggers during active listening",
-                    checked = settings.noiseSuppressionEnabled,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(noiseSuppressionEnabled = c) } }
-                )
-            }
-        }
-
         // AUTOMATION SETTINGS
         item {
             HumeraGlassCard {
@@ -425,7 +503,7 @@ fun SettingsScreen(
                     onChange = { v -> onUpdateSettings { it.copy(maxTaskCount = v.toInt()) } }
                 )
                 LabeledSlider(
-                    title = "Max Concurrent API Calls",
+                    title = "Max Concurrent Independent Tasks",
                     valueText = "${settings.maxConcurrentApiRequests}",
                     value = settings.maxConcurrentApiRequests.toFloat(),
                     range = 1f..4f,
@@ -440,7 +518,7 @@ fun SettingsScreen(
                 )
                 SettingToggleRow(
                     title = "Confirm Sensitive Actions",
-                    subtitle = "Always ask before sending drafts, dialing calls, or high-risk steps",
+                    subtitle = "Always ask before sending drafts, dialing calls, following/deleting, or high-risk steps",
                     checked = settings.confirmSensitiveActions,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(confirmSensitiveActions = c) } }
                 )
@@ -521,7 +599,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 if (memories.isEmpty()) {
                     Text(
-                        text = "No custom memory facts saved yet. Passwords, PINs, and OTPs are automatically blocked.",
+                        text = "No custom memory facts saved yet. Passwords, PINs, OTPs, and API keys are automatically blocked.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -560,7 +638,7 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 SettingToggleRow(
-                    title = "Local-Only Mode",
+                    title = "Local-Only / Offline Mode",
                     subtitle = "Disables cloud AI requests; keeps offline device controls active",
                     checked = settings.localOnlyMode,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(localOnlyMode = c) } }
@@ -582,12 +660,32 @@ fun SettingsScreen(
                     Icon(Icons.Default.Lock, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Lock-Screen & Android Limits: Humera never bypasses PIN/biometric locks, never reads password fields or banking OTPs, and cannot listen silently after being force-stopped by Android. Protected actions require unlocking your device.",
+                        text = "Lock-Screen & Android Limits: Humera never bypasses PIN/biometric locks, never reads password fields or banking OTPs, excludes local databases and Keystore credentials from Android cloud backups, and cannot listen silently after being force-stopped by Android.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
+        }
+
+        // DIAGNOSTICS, DATA EXPORT, FULL WIPE & ABOUT
+        item {
+            DiagnosticsAboutSection(
+                settings = settings,
+                telemetry = telemetry,
+                healthyKeyCount = healthyKeyCount,
+                totalKeyCount = apiKeys.size,
+                totalTokensUsed = totalTokensUsed,
+                enrolledWakeTemplateCount = enrolledWakeTemplateCount,
+                isAccessibilityConnected = isAccessibilityConnected,
+                isForegroundServiceRunning = isForegroundServiceRunning,
+                isWakeStandbyActive = isWakeStandbyActive,
+                exportedDataJson = exportedDataJson,
+                onSetRetentionDays = onSetRetentionDays,
+                onExportData = onExportData,
+                onDismissExport = onDismissExport,
+                onClearAllLocalData = onClearAllLocalData
+            )
         }
     }
 

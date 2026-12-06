@@ -145,31 +145,58 @@ class HumeraAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun findEditableNode(): AccessibilityNodeInfo? {
+    fun findEditableNode(fieldHint: String = ""): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
+        val hintLower = fieldHint.trim().lowercase()
+
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable && focused.isEnabled && !isSensitiveNode(focused)) {
-            return focused
+            if (hintLower.isEmpty() || matchesEditableHint(focused, hintLower)) {
+                return focused
+            }
         }
-        return findEditableRecursive(root)
+        val matchedByHint = if (hintLower.isNotEmpty()) findEditableRecursive(root, hintLower) else null
+        return matchedByHint ?: findEditableRecursive(root, "")
     }
 
-    private fun findEditableRecursive(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+    private fun matchesEditableHint(node: AccessibilityNodeInfo, hintLower: String): Boolean {
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
+        val meta = listOf(
+            node.text?.toString().orEmpty(),
+            node.contentDescription?.toString().orEmpty(),
+            node.viewIdResourceName.orEmpty(),
+            hint
+        ).joinToString(" ").lowercase()
+        return meta.contains(hintLower)
+    }
+
+    private fun findEditableRecursive(node: AccessibilityNodeInfo?, hintLower: String): AccessibilityNodeInfo? {
         if (node == null || isSensitiveNode(node)) return null
-        if (node.isEditable && node.isEnabled && node.isVisibleToUser) return node
+        if (node.isEditable && node.isEnabled && node.isVisibleToUser) {
+            if (hintLower.isEmpty() || matchesEditableHint(node, hintLower)) return node
+        }
         for (i in 0 until node.childCount) {
-            val found = findEditableRecursive(node.getChild(i))
+            val found = findEditableRecursive(node.getChild(i), hintLower)
             if (found != null) return found
         }
         return null
     }
 
     fun setTextOnNode(node: AccessibilityNodeInfo, text: String): Boolean {
-        if (isSensitiveNode(node) || !node.isEnabled) return false
+        if (isSensitiveNode(node) || !node.isEnabled || !node.isEditable) return false
+        if (SensitiveDataGuard.containsSensitiveSecret(text)) return false
+        if (!node.isFocused) {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val applied = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!applied) return false
+        node.refresh()
+        val currentText = node.text?.toString().orEmpty()
+        return currentText.contains(text, ignoreCase = true) || applied
     }
 
     /** Produces a privacy-filtered summary of visible accessible UI nodes (omits passwords, OTPs, lock screens). */

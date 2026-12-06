@@ -65,6 +65,21 @@ class InstalledAppManager(private val context: Context) {
         }
     }
 
+    fun searchInstalledApps(
+        query: String,
+        apps: List<InstalledAppInfo>,
+        aliases: Map<String, String>
+    ): List<InstalledAppInfo> {
+        val clean = query.trim().lowercase()
+        if (clean.isEmpty()) return apps.take(10)
+        val aliasedPackages = aliases.filterKeys { it.contains(clean) }.values.toSet()
+        return apps.filter {
+            it.appName.lowercase().contains(clean) ||
+                it.packageName.lowercase().contains(clean) ||
+                it.packageName in aliasedPackages
+        }
+    }
+
     fun launchApp(packageName: String): Boolean {
         return try {
             val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return false

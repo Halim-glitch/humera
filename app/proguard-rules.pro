@@ -1,4 +1,4 @@
-# Humera Production ProGuard / R8 Rules
+# Humera Production ProGuard / R8 Rules (Strictly No Firebase)
 
 # Keep line numbers & source files for clean crash diagnostics
 -keepattributes SourceFile,LineNumberTable
@@ -15,10 +15,13 @@
 -keep class com.example.accessibility.** { *; }
 -keep class com.example.screen.capture.** { *; }
 
-# Preserve BuildConfig and App Check resources
+# Preserve BuildConfig
 -keep class com.example.BuildConfig { *; }
 
-# Firebase AI Logic & App Check
--keep class com.google.firebase.ai.** { *; }
--keep class com.google.firebase.appcheck.** { *; }
--dontwarn com.google.firebase.**
+# OkHttp optional platform warnings
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn javax.annotation.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
