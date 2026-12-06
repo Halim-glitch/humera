@@ -62,7 +62,7 @@ data class VoiceCapabilities(
             supportsPitch = false,
             supportsSsml = false,
             supportsStreaming = true,
-            capabilityNote = "Chirp 3 HD uses native neural prosody; pitch, SSML, and manual rate overrides are intentionally disabled."
+            capabilityNote = "Chirp 3 HD uses native neural prosody; pitch, SSML, and manual speaking-speed overrides are unsupported and intentionally disabled."
         )
 
         val ANDROID_LOCAL = VoiceCapabilities(
@@ -70,7 +70,7 @@ data class VoiceCapabilities(
             supportsPitch = true,
             supportsSsml = false,
             supportsStreaming = false,
-            capabilityNote = "Local Android TTS supports speaking speed and gentle tone adjustment."
+            capabilityNote = "Local Android TTS supports speaking speed adjustment."
         )
     }
 }
@@ -104,14 +104,30 @@ enum class CloudTtsProxyState(val label: String) {
 }
 
 /**
- * Real synthesis and playback latency telemetry captured per spoken turn.
+ * Stage-by-stage synthesis, streaming, loudness, and playback telemetry captured per spoken turn.
+ * TTFA is strictly measured from turn start (or AI response completion) until AudioTrack actually
+ * begins outputting the first audio segment — never conflated with HTTP completion duration.
  */
 data class VoiceLatencyMetrics(
+    val aiResponseCompletedAtMs: Long? = null,
+    val preprocessingLatencyMs: Long? = null,
+    val ttsRequestStartedAtMs: Long? = null,
+    val ttsFirstByteLatencyMs: Long? = null,
     val timeToFirstAudioMs: Long? = null,
     val totalSynthesisLatencyMs: Long? = null,
+    val totalSpeechDurationMs: Long? = null,
     val actualProviderUsed: String = "",
     val actualVoiceUsed: String = "",
     val sampleRateHertz: Int? = null,
+    val outputFormatLabel: String = "",
+    val audioRouteLabel: String = "",
+    val appVolumePercent: Int = 92,
+    val systemMediaVolumePercent: Int? = null,
+    val streamingUsed: Boolean = false,
+    val inputRmsDbfs: Float? = null,
+    val outputRmsDbfs: Float? = null,
+    val appliedGainDb: Float? = null,
+    val clippingRatio: Float? = null,
     val chunkCount: Int = 0,
     val playbackSucceeded: Boolean = false,
     val interrupted: Boolean = false,
@@ -128,8 +144,14 @@ data class VoiceRuntimeStatus(
     val activeCapabilities: VoiceCapabilities = VoiceCapabilities.ANDROID_LOCAL,
     val cloudProxyState: CloudTtsProxyState = CloudTtsProxyState.NOT_CONFIGURED,
     val isLocalTtsReady: Boolean = false,
+    val isVerifiedActive: Boolean = false,
+    val isOnline: Boolean = true,
     val isSpeaking: Boolean = false,
     val isPreviewing: Boolean = false,
+    val audioRouteLabel: String = "Device Speaker",
+    val outputFormatLabel: String = "Not started",
+    val audioTrackStateLabel: String = "IDLE",
+    val systemMediaVolumePercent: Int? = null,
     val fallbackNotice: String? = null,
     val offerLocalFallbackSwitch: Boolean = false,
     val missingLanguagePacks: Set<String> = emptySet(),
@@ -248,8 +270,8 @@ object VoiceLanguageDetector {
 
 /**
  * Conversational speech preprocessor tuned for English, Hindi, Bengali, Hinglish,
- * Indian railway terms, currency, dates, times, URLs, and technical acronyms while preserving
- * natural conversational punctuation pauses.
+ * Indian railway terminology, currency, dates, times, URLs, and technical acronyms while
+ * preserving natural conversational punctuation and sentence rhythm.
  */
 object NaturalSpeechPreprocessor {
 
@@ -284,8 +306,9 @@ object NaturalSpeechPreprocessor {
             .replace("•", ", ")
             .replace("—", ", ")
             .replace("–", ", ")
-            .replace("\n\n", ". ")
-            .replace("\n", ". ")
+            .replace(Regex("\\n{2,}"), ". ")
+            .replace(Regex("(?<![.!?।,:;])\\n"), ", ")
+            .replace("\n", " ")
 
         text = rupeeRegex.replace(text) { m ->
             val amt = m.groupValues[1].replace(",", "")
@@ -360,6 +383,7 @@ object NaturalSpeechPreprocessor {
                 .replace(Regex("\\bTTS\\b"), "T T S")
                 .replace(Regex("\\bOTP\\b"), "O T P")
                 .replace(Regex("\\bPIN\\b"), "pin")
+                .replace(Regex("\\bUPI\\b"), "U P I")
                 .replace(Regex("\\bGB\\b"), "gigabytes")
                 .replace(Regex("\\bMB\\b"), "megabytes")
                 .replace(Regex("\\bkm\\b", RegexOption.IGNORE_CASE), "kilometers")
@@ -370,23 +394,31 @@ object NaturalSpeechPreprocessor {
 
         return text
             .replace(Regex("\\.\\s*\\."), ".")
+            .replace(Regex(",\\s*,"), ",")
             .replace(whitespaceRegex, " ")
             .trim()
     }
 
     /**
-     * Splits long responses into natural conversational chunks (~160-220 chars) at sentence boundaries
-     * (supporting English `. ! ?` and Devanagari/Bengali `।`) so streaming playback starts quickly
-     * and never cuts off the final sentence or duplicates text.
+     * Latency-optimized natural sentence chunker:
+     * - Prioritizes a natural first sentence (capped around [firstChunkMaxChars]) so Time To First
+     *   Audio (TTFA) stays fast without breaking mid-phrase.
+     * - Groups subsequent sentences up to [maxChunkChars] to preserve full natural rhythm and
+     *   avoid choppy fragmentation.
+     * - Supports English `. ! ?` and Devanagari/Bengali `।` sentence terminators.
+     * - Never drops the final sentence or duplicates chunks.
      */
     fun splitIntoSpeakableChunks(
         rawText: String,
         languageTag: String = "en-IN",
-        maxChunkChars: Int = 220
+        maxChunkChars: Int = 240,
+        firstChunkMaxChars: Int = 115
     ): List<String> {
         val cleaned = cleanForNaturalSpeech(rawText, languageTag)
         if (cleaned.isEmpty()) return emptyList()
-        if (cleaned.length <= maxChunkChars) return listOf(cleaned)
+        if (cleaned.length <= maxChunkChars && cleaned.length <= firstChunkMaxChars) {
+            return listOf(cleaned)
+        }
 
         val sentences = Regex("(?<=[.!?।])\\s+")
             .split(cleaned)
@@ -398,6 +430,8 @@ object NaturalSpeechPreprocessor {
         val chunks = mutableListOf<String>()
         val current = StringBuilder()
 
+        fun activeLimit(): Int = if (chunks.isEmpty()) firstChunkMaxChars.coerceAtMost(maxChunkChars) else maxChunkChars
+
         fun flushCurrent() {
             val s = current.toString().trim()
             if (s.isNotEmpty()) chunks.add(s)
@@ -405,45 +439,67 @@ object NaturalSpeechPreprocessor {
         }
 
         for (sentence in sentences) {
-            if (sentence.length > maxChunkChars) {
+            val limit = activeLimit()
+            if (sentence.length > limit) {
                 flushCurrent()
-                val clauses = sentence.split(Regex("(?<=,)\\s+"))
-                val clauseBuf = StringBuilder()
-                for (clause in clauses) {
-                    if (clauseBuf.isNotEmpty() && clauseBuf.length + 1 + clause.length > maxChunkChars) {
-                        chunks.add(clauseBuf.toString().trim())
-                        clauseBuf.setLength(0)
-                    }
-                    if (clause.length > maxChunkChars) {
-                        var start = 0
-                        while (start < clause.length) {
-                            val end = (start + maxChunkChars).coerceAtMost(clause.length)
-                            val cut = if (end < clause.length) {
-                                clause.lastIndexOf(' ', end).takeIf { it > start + 20 } ?: end
-                            } else end
-                            chunks.add(clause.substring(start, cut).trim())
-                            start = cut
-                            while (start < clause.length && clause[start] == ' ') start++
-                        }
-                    } else {
-                        if (clauseBuf.isNotEmpty()) clauseBuf.append(' ')
-                        clauseBuf.append(clause)
-                    }
-                }
-                if (clauseBuf.isNotEmpty()) {
-                    chunks.add(clauseBuf.toString().trim())
-                }
+                splitLongSentenceAtClauses(sentence, activeLimit(), maxChunkChars, chunks)
                 continue
             }
 
-            if (current.isNotEmpty() && current.length + 1 + sentence.length > maxChunkChars) {
+            if (current.isNotEmpty() && current.length + 1 + sentence.length > limit) {
                 flushCurrent()
             }
             if (current.isNotEmpty()) current.append(' ')
             current.append(sentence)
+
+            // Flush immediately once we have a natural complete first sentence so TTFA starts right away
+            if (chunks.isEmpty() && current.length >= 28) {
+                flushCurrent()
+            }
         }
         flushCurrent()
 
         return chunks.filter { it.isNotBlank() }
+    }
+
+    private fun splitLongSentenceAtClauses(
+        sentence: String,
+        firstLimit: Int,
+        subsequentLimit: Int,
+        out: MutableList<String>
+    ) {
+        val clauses = sentence.split(Regex("(?<=[,;:])\\s+"))
+        val buf = StringBuilder()
+        for (clause in clauses) {
+            val limit = if (out.isEmpty()) firstLimit else subsequentLimit
+            if (buf.isNotEmpty() && buf.length + 1 + clause.length > limit) {
+                out.add(buf.toString().trim())
+                buf.setLength(0)
+            }
+            val currentLimit = if (out.isEmpty()) firstLimit else subsequentLimit
+            if (clause.length > currentLimit) {
+                if (buf.isNotEmpty()) {
+                    out.add(buf.toString().trim())
+                    buf.setLength(0)
+                }
+                var start = 0
+                while (start < clause.length) {
+                    val segLimit = if (out.isEmpty()) firstLimit else subsequentLimit
+                    val end = (start + segLimit).coerceAtMost(clause.length)
+                    val cut = if (end < clause.length) {
+                        clause.lastIndexOf(' ', end).takeIf { it > start + 24 } ?: end
+                    } else end
+                    out.add(clause.substring(start, cut).trim())
+                    start = cut
+                    while (start < clause.length && clause[start] == ' ') start++
+                }
+            } else {
+                if (buf.isNotEmpty()) buf.append(' ')
+                buf.append(clause)
+            }
+        }
+        if (buf.isNotEmpty()) {
+            out.add(buf.toString().trim())
+        }
     }
 }

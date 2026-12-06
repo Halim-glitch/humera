@@ -3,6 +3,7 @@ package com.example.voice.tts
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +36,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "HumeraSpeechOutput"
 
@@ -45,6 +48,214 @@ data class VoiceSelectionDecision(
     val isLanguageSupported: Boolean,
     val offerLocalFallbackSwitch: Boolean = false
 )
+
+data class AudioOutputDiagnostics(
+    val routeLabel: String = "Device Speaker",
+    val systemMediaVolumePercent: Int? = null
+)
+
+/**
+ * Abstraction over Android [AudioTrack] playback so production uses real hardware AudioTrack
+ * (USAGE_MEDIA + CONTENT_TYPE_SPEECH, partial-write loop, playbackHeadPosition drain wait)
+ * while automated tests can deterministically verify partial writes, real drain completion,
+ * single-track reuse, and instant barge-in cancellation.
+ */
+interface PcmPlaybackSink {
+    val sampleRateHertz: Int
+    val totalFramesWritten: Long
+    val stateLabel: String
+    fun setVolume(volume: Float)
+    fun ensurePlaying()
+    suspend fun writePcm(pcm16MonoBytes: ByteArray, isCancelled: () -> Boolean): Boolean
+    suspend fun awaitDrainComplete(isCancelled: () -> Boolean): Boolean
+    fun stopImmediate()
+    fun release()
+}
+
+interface PcmPlaybackSinkFactory {
+    fun create(sampleRateHertz: Int): PcmPlaybackSink
+}
+
+class AndroidAudioTrackPlaybackSink(
+    override val sampleRateHertz: Int
+) : PcmPlaybackSink {
+
+    private val track: AudioTrack
+    private val framesWrittenCounter = AtomicLong(0L)
+    @Volatile private var released = false
+
+    override val totalFramesWritten: Long
+        get() = framesWrittenCounter.get()
+
+    override val stateLabel: String
+        get() = when {
+            released -> "RELEASED"
+            track.state != AudioTrack.STATE_INITIALIZED -> "UNINITIALIZED"
+            track.playState == AudioTrack.PLAYSTATE_PLAYING -> "PLAYING"
+            track.playState == AudioTrack.PLAYSTATE_PAUSED -> "PAUSED"
+            else -> "STOPPED"
+        }
+
+    init {
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRateHertz,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        // ~250ms minimum buffer prevents streaming underruns without adding excessive drain lag
+        val targetBuf = maxOf(minBuf * 2, (sampleRateHertz * 2) / 4)
+
+        // USAGE_MEDIA + CONTENT_TYPE_SPEECH avoids the quiet OEM STREAM_ASSISTANT curve
+        // and routes cleanly across speaker, wired headsets, and Bluetooth A2DP/BLE audio.
+        track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRateHertz)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(targetBuf)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+
+    override fun setVolume(volume: Float) {
+        if (released || track.state != AudioTrack.STATE_INITIALIZED) return
+        try {
+            track.setVolume(volume.coerceIn(0.05f, 1.0f))
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun ensurePlaying() {
+        if (released || track.state != AudioTrack.STATE_INITIALIZED) return
+        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            track.play()
+        }
+    }
+
+    override suspend fun writePcm(pcm16MonoBytes: ByteArray, isCancelled: () -> Boolean): Boolean {
+        if (released || track.state != AudioTrack.STATE_INITIALIZED || pcm16MonoBytes.isEmpty()) {
+            return false
+        }
+        val alignedLen = (pcm16MonoBytes.size / 2) * 2
+        if (alignedLen <= 0) return false
+
+        ensurePlaying()
+        var offset = 0
+        var zeroWriteStreak = 0
+        val chunkStep = 4096
+
+        while (offset < alignedLen && !isCancelled() && !released) {
+            val remaining = alignedLen - offset
+            val toWrite = remaining.coerceAtMost(chunkStep)
+            val written = try {
+                track.write(pcm16MonoBytes, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioTrack write error", e)
+                return false
+            }
+
+            if (written > 0) {
+                offset += written
+                framesWrittenCounter.addAndGet((written / 2).toLong())
+                zeroWriteStreak = 0
+            } else if (written == 0) {
+                zeroWriteStreak++
+                if (zeroWriteStreak >= 25) return false
+                delay(10L)
+            } else {
+                Log.w(TAG, "AudioTrack write returned error code=$written")
+                return false
+            }
+        }
+        return !isCancelled() && offset >= alignedLen
+    }
+
+    /**
+     * Waits until Android's playback head actually reaches [totalFramesWritten] instead of
+     * stopping/releasing as soon as the final write() copies bytes into the kernel buffer.
+     * Prevents cut-off final words and syllables!
+     */
+    override suspend fun awaitDrainComplete(isCancelled: () -> Boolean): Boolean {
+        if (released || track.state != AudioTrack.STATE_INITIALIZED) return false
+        val targetFrames = framesWrittenCounter.get()
+        if (targetFrames <= 0L) return true
+
+        val initialHead = currentPlaybackHeadFrames()
+        val remainingFrames = (targetFrames - initialHead).coerceAtLeast(0L)
+        val expectedRemainingMs = ((remainingFrames * 1000L) / sampleRateHertz.coerceAtLeast(8000)).coerceAtLeast(0L)
+        val maxWaitMs = expectedRemainingMs + 450L
+        val deadlineMs = System.currentTimeMillis() + maxWaitMs
+        var lastHead = initialHead
+        var stagnantTicks = 0
+
+        while (!isCancelled() && !released && System.currentTimeMillis() < deadlineMs) {
+            val head = currentPlaybackHeadFrames()
+            if (head >= targetFrames) {
+                return true
+            }
+            if (head == lastHead) {
+                stagnantTicks++
+                // If hardware playback head isn't advancing at all (e.g., Robolectric stub), wait remaining audio duration safely
+                if (stagnantTicks > 6 && System.currentTimeMillis() >= deadlineMs - 300L) {
+                    break
+                }
+            } else {
+                lastHead = head
+                stagnantTicks = 0
+            }
+            delay(18L)
+        }
+        return !isCancelled()
+    }
+
+    private fun currentPlaybackHeadFrames(): Long {
+        return try {
+            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    override fun stopImmediate() {
+        if (released) return
+        try {
+            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                track.pause()
+                track.flush()
+                track.stop()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun release() {
+        if (released) return
+        released = true
+        try {
+            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                track.stop()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            track.release()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+object DefaultPcmPlaybackSinkFactory : PcmPlaybackSinkFactory {
+    override fun create(sampleRateHertz: Int): PcmPlaybackSink = AndroidAudioTrackPlaybackSink(sampleRateHertz)
+}
 
 /**
  * Pure, deterministic voice selection engine (tested directly in JVM unit tests).
@@ -228,6 +439,7 @@ interface SpeechOutputEngine {
         settings: HumeraSettings,
         explicitLanguageTag: String? = null,
         isOnline: Boolean = true,
+        aiResponseCompletedAtMs: Long? = null,
         onComplete: (() -> Unit)? = null
     )
     fun previewVoice(
@@ -241,16 +453,19 @@ interface SpeechOutputEngine {
 }
 
 /**
- * Production provider-based speech output controller supporting:
- * 1. PREMIUM_NEURAL_VOICE: Google Cloud Chirp 3 HD via user's HTTPS proxy with sentence-level
- *    concurrent prefetching, reusable single AudioTrack per turn, TTFA + latency metrics, and
- *    ZERO silent fallback to robotic Android TTS.
- * 2. LOCAL_DEVICE_VOICE: On-device Android System TTS with honest voice/gender inspection,
- *    HI/BN/EN pack availability verification, AudioFocus, and immediate barge-in interruption.
+ * Production provider-based speech output controller:
+ * 1. PREMIUM_NEURAL_VOICE: Google Cloud Chirp 3 HD via HTTPS backend proxy with genuine progressive
+ *    streaming (/v1/tts/stream) + bounded concurrent prefetching for subsequent sentences,
+ *    RIFF/WAVE + PCM16 validation, safe loudness normalization & soft-knee peak limiting,
+ *    single reusable AudioTrack (USAGE_MEDIA + CONTENT_TYPE_SPEECH) with real playback-head drain,
+ *    stage-by-stage TTFA telemetry, and ZERO silent fallback to local Android TTS.
+ * 2. LOCAL_DEVICE_VOICE: On-device Android System TTS with USAGE_MEDIA routing, natural pitch,
+ *    honest voice/gender inspection, HI/BN/EN pack verification, AudioFocus, and instant barge-in.
  */
 class HumeraSpeechOutputController(
     private val context: Context,
-    private val cloudClient: CloudChirpTtsClient = CloudChirpTtsClient()
+    private val cloudClient: CloudChirpTtsClient = CloudChirpTtsClient(),
+    private val sinkFactory: PcmPlaybackSinkFactory = DefaultPcmPlaybackSinkFactory
 ) : SpeechOutputEngine {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -259,8 +474,7 @@ class HumeraSpeechOutputController(
 
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
-    @Volatile private var reusableAudioTrack: AudioTrack? = null
-    @Volatile private var reusableTrackSampleRate: Int = 0
+    @Volatile private var activePlaybackSink: PcmPlaybackSink? = null
     private var activeSpeakJob: Job? = null
     private val sessionToken = AtomicInteger(0)
 
@@ -288,6 +502,48 @@ class HumeraSpeechOutputController(
 
     init {
         initializeLocalTts()
+        refreshAudioDiagnosticsSnapshot()
+    }
+
+    fun inspectAudioOutputDiagnostics(): AudioOutputDiagnostics {
+        val route = try {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            when {
+                outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                } -> "Bluetooth Headset"
+                outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+                } -> "Wired / USB Headset"
+                else -> "Device Speaker"
+            }
+        } catch (_: Exception) {
+            "Device Speaker"
+        }
+
+        val mediaVolPct = try {
+            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (max > 0) ((cur * 100f) / max.toFloat()).toInt().coerceIn(0, 100) else null
+        } catch (_: Exception) {
+            null
+        }
+        return AudioOutputDiagnostics(routeLabel = route, systemMediaVolumePercent = mediaVolPct)
+    }
+
+    private fun refreshAudioDiagnosticsSnapshot() {
+        val diag = inspectAudioOutputDiagnostics()
+        _runtimeStatus.value = _runtimeStatus.value.copy(
+            audioRouteLabel = diag.routeLabel,
+            systemMediaVolumePercent = diag.systemMediaVolumePercent,
+            audioTrackStateLabel = activePlaybackSink?.stateLabel ?: "IDLE"
+        )
     }
 
     private fun initializeLocalTts() {
@@ -295,14 +551,10 @@ class HumeraSpeechOutputController(
             tts = TextToSpeech(context.applicationContext) { status ->
                 ttsReady = status == TextToSpeech.SUCCESS
                 if (ttsReady) {
-                    val usageAttr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        AudioAttributes.USAGE_ASSISTANT
-                    } else {
-                        AudioAttributes.USAGE_MEDIA
-                    }
+                    // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH so local TTS matches full media loudness
                     tts?.setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(usageAttr)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
@@ -331,6 +583,7 @@ class HumeraSpeechOutputController(
                     Log.e(TAG, "Android TextToSpeech initialization failed with status=$status")
                     _runtimeStatus.value = _runtimeStatus.value.copy(
                         isLocalTtsReady = false,
+                        isVerifiedActive = false,
                         activeVoiceName = "Android TTS unavailable",
                         lastError = "Android Text-to-Speech engine failed to initialize on this device."
                     )
@@ -341,6 +594,7 @@ class HumeraSpeechOutputController(
             ttsReady = false
             _runtimeStatus.value = _runtimeStatus.value.copy(
                 isLocalTtsReady = false,
+                isVerifiedActive = false,
                 lastError = "Android TTS unavailable: ${e.localizedMessage ?: "init failed"}"
             )
         }
@@ -418,6 +672,7 @@ class HumeraSpeechOutputController(
                 missingLanguagePacks = missingPacks,
                 lastError = null
             )
+            refreshAudioDiagnosticsSnapshot()
         } catch (e: Exception) {
             Log.w(TAG, "Error inspecting Android TTS voices", e)
         }
@@ -430,6 +685,7 @@ class HumeraSpeechOutputController(
         rebuildCombinedVoices()
         _runtimeStatus.value = _runtimeStatus.value.copy(
             cloudProxyState = result.state,
+            isVerifiedActive = if (result.state != CloudTtsProxyState.READY) false else _runtimeStatus.value.isVerifiedActive,
             fallbackNotice = if (result.state != CloudTtsProxyState.READY && proxyBaseUrl.isNotBlank()) result.message else null,
             offerLocalFallbackSwitch = result.state != CloudTtsProxyState.READY &&
                 _runtimeStatus.value.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE
@@ -451,14 +707,17 @@ class HumeraSpeechOutputController(
         settings: HumeraSettings,
         explicitLanguageTag: String?,
         isOnline: Boolean,
+        aiResponseCompletedAtMs: Long?,
         onComplete: (() -> Unit)?
     ) {
         if (text.isBlank()) {
             onComplete?.invoke()
             return
         }
+        val prepStartMs = System.currentTimeMillis()
         val targetLang = resolveTargetLanguage(text, settings, explicitLanguageTag)
         val chunks = NaturalSpeechPreprocessor.splitIntoSpeakableChunks(text, targetLang)
+        val prepMs = (System.currentTimeMillis() - prepStartMs).coerceAtLeast(0L)
         if (chunks.isEmpty()) {
             onComplete?.invoke()
             return
@@ -485,6 +744,9 @@ class HumeraSpeechOutputController(
             decision = decision,
             settings = settings,
             isPreview = false,
+            isOnline = isOnline,
+            aiResponseCompletedAtMs = aiResponseCompletedAtMs,
+            preprocessingLatencyMs = prepMs,
             onComplete = onComplete
         )
     }
@@ -495,19 +757,41 @@ class HumeraSpeechOutputController(
         settings: HumeraSettings,
         isOnline: Boolean
     ) {
+        val prepStartMs = System.currentTimeMillis()
         val normalizedLang = VoiceLanguageDetector.normalizeBcp47(voice?.localeTag ?: languageTag)
         val sample = VoiceSampleTexts.sampleFor(normalizedLang)
         val chunks = NaturalSpeechPreprocessor.splitIntoSpeakableChunks(sample, normalizedLang)
+        val prepMs = (System.currentTimeMillis() - prepStartMs).coerceAtLeast(0L)
 
         val decision = if (voice != null) {
-            VoiceSelectionDecision(
-                selectedVoice = voice,
-                resolvedProvider = voice.provider,
-                targetLanguageTag = normalizedLang,
-                fallbackNotice = null,
-                isLanguageSupported = true,
-                offerLocalFallbackSwitch = false
-            )
+            if (voice.provider == TtsProviderType.PREMIUM_NEURAL_VOICE && settings.cloudTtsProxyUrl.isBlank()) {
+                VoiceSelectionDecision(
+                    selectedVoice = null,
+                    resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
+                    targetLanguageTag = normalizedLang,
+                    fallbackNotice = "Configure your HTTPS Chirp 3 HD proxy URL before previewing Premium Neural Voice.",
+                    isLanguageSupported = false,
+                    offerLocalFallbackSwitch = true
+                )
+            } else if (voice.provider == TtsProviderType.PREMIUM_NEURAL_VOICE && !isOnline) {
+                VoiceSelectionDecision(
+                    selectedVoice = null,
+                    resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
+                    targetLanguageTag = normalizedLang,
+                    fallbackNotice = "Device is offline — Premium Neural Voice preview requires internet connectivity.",
+                    isLanguageSupported = false,
+                    offerLocalFallbackSwitch = true
+                )
+            } else {
+                VoiceSelectionDecision(
+                    selectedVoice = voice,
+                    resolvedProvider = voice.provider,
+                    targetLanguageTag = normalizedLang,
+                    fallbackNotice = null,
+                    isLanguageSupported = true,
+                    offerLocalFallbackSwitch = false
+                )
+            }
         } else {
             VoiceCatalogSelector.selectBestVoice(
                 preferredProvider = TtsProviderType.fromId(settings.ttsProvider),
@@ -527,8 +811,17 @@ class HumeraSpeechOutputController(
             decision = decision,
             settings = settings,
             isPreview = true,
+            isOnline = isOnline,
+            aiResponseCompletedAtMs = null,
+            preprocessingLatencyMs = prepMs,
             onComplete = null
         )
+    }
+
+    private sealed class StreamQueueItem {
+        data class Audio(val segment: CloudTtsStreamSegment) : StreamQueueItem()
+        data class ChunkDone(val summary: CloudTtsStreamSummary) : StreamQueueItem()
+        data class Failure(val error: String) : StreamQueueItem()
     }
 
     private fun startPlaybackJob(
@@ -536,11 +829,16 @@ class HumeraSpeechOutputController(
         decision: VoiceSelectionDecision,
         settings: HumeraSettings,
         isPreview: Boolean,
+        isOnline: Boolean,
+        aiResponseCompletedAtMs: Long?,
+        preprocessingLatencyMs: Long,
         onComplete: (() -> Unit)?
     ) {
         interruptImmediately()
         val myToken = sessionToken.incrementAndGet()
-        val turnStartMs = System.currentTimeMillis()
+        val turnStartMs = aiResponseCompletedAtMs ?: System.currentTimeMillis()
+        val audioDiag = inspectAudioOutputDiagnostics()
+        val appVolPct = (settings.speakingVolume.coerceIn(0.1f, 1.0f) * 100f).toInt()
 
         val selectedVoice = decision.selectedVoice
         HumeraDiagnosticsLogger.log(
@@ -550,10 +848,12 @@ class HumeraSpeechOutputController(
                 "provider" to decision.resolvedProvider.id,
                 "voiceId" to selectedVoice?.id.orEmpty().ifBlank { "none" },
                 "supported" to decision.isLanguageSupported.toString(),
-                "chunks" to chunks.size.toString()
+                "chunks" to chunks.size.toString(),
+                "route" to audioDiag.routeLabel
             )
         )
 
+        // Do NOT set isVerifiedActive = true yet! Only after real synthesis + playback succeed!
         _runtimeStatus.value = _runtimeStatus.value.copy(
             activeProvider = decision.resolvedProvider,
             activeVoiceId = selectedVoice?.id.orEmpty(),
@@ -577,6 +877,10 @@ class HumeraSpeechOutputController(
                 } else {
                     VoiceCapabilities.ANDROID_LOCAL
                 },
+            isOnline = isOnline,
+            isVerifiedActive = false,
+            audioRouteLabel = audioDiag.routeLabel,
+            systemMediaVolumePercent = audioDiag.systemMediaVolumePercent,
             fallbackNotice = decision.fallbackNotice,
             offerLocalFallbackSwitch = decision.offerLocalFallbackSwitch,
             isPreviewing = isPreview,
@@ -594,11 +898,18 @@ class HumeraSpeechOutputController(
             _runtimeStatus.value = _runtimeStatus.value.copy(
                 isSpeaking = false,
                 isPreviewing = false,
+                isVerifiedActive = false,
+                audioTrackStateLabel = "IDLE",
                 lastError = err,
                 offerLocalFallbackSwitch = decision.offerLocalFallbackSwitch,
                 lastMetrics = VoiceLatencyMetrics(
+                    aiResponseCompletedAtMs = aiResponseCompletedAtMs,
+                    preprocessingLatencyMs = preprocessingLatencyMs,
                     actualProviderUsed = decision.resolvedProvider.id,
                     actualVoiceUsed = selectedVoice?.id.orEmpty(),
+                    audioRouteLabel = audioDiag.routeLabel,
+                    appVolumePercent = appVolPct,
+                    systemMediaVolumePercent = audioDiag.systemMediaVolumePercent,
                     chunkCount = chunks.size,
                     playbackSucceeded = false,
                     errorMessage = err
@@ -614,100 +925,209 @@ class HumeraSpeechOutputController(
             _runtimeStatus.value = _runtimeStatus.value.copy(isSpeaking = true, isPreviewing = isPreview)
             HumeraDiagnosticsLogger.log(
                 DiagnosticEventType.PLAYBACK_STARTED,
-                "Speech playback started (${decision.resolvedProvider.id}, ${chunks.size} chunk(s))"
+                "Speech turn started (${decision.resolvedProvider.id}, ${chunks.size} chunk(s), route=${audioDiag.routeLabel})"
             )
 
+            val ttsReqStartMs = System.currentTimeMillis()
+            var ttsFirstByteMs: Long? = null
             var ttfaMs: Long? = null
+            var playbackStartClockMs: Long? = null
             var totalSynthMs = 0L
             var sampleRateUsed: Int? = null
+            var outputFormatLabel = ""
+            var streamingUsed = false
+            var lastInputRmsDbfs: Float? = null
+            var lastOutputRmsDbfs: Float? = null
+            var lastAppliedGainDb: Float? = null
+            var maxClippingRatio: Float? = null
             var succeeded = false
             var failureReason: String? = null
             var wasInterrupted = false
 
             try {
                 if (decision.resolvedProvider == TtsProviderType.PREMIUM_NEURAL_VOICE && selectedVoice != null) {
-                    // Concurrent bounded prefetch channel (prefetch chunk N+1 while chunk N plays)
-                    val prefetchChannel = Channel<Result<CloudTtsAudioResult>>(capacity = 2)
+                    // Progressive streaming for chunk 0 + ordered bounded prefetch for chunks 1..N
+                    val chunkChannels = List(chunks.size) { Channel<StreamQueueItem>(capacity = 8) }
                     val producerJob = launch(Dispatchers.IO) {
-                        try {
-                            for (chunk in chunks) {
-                                if (!isActive || sessionToken.get() != myToken) break
-                                val synthRes = cloudClient.synthesize(
-                                    proxyBaseUrl = settings.cloudTtsProxyUrl,
-                                    authToken = settings.cloudTtsAuthToken,
-                                    text = chunk,
-                                    voiceName = selectedVoice.id,
-                                    languageCode = decision.targetLanguageTag,
-                                    capabilities = selectedVoice.capabilities,
-                                    speakingRate = settings.speakingSpeed
-                                )
-                                prefetchChannel.send(synthRes)
-                                if (synthRes.isFailure) break
+                        // Bounded concurrency (max 2 in-flight HTTP requests: current + next sentence)
+                        val semaphore = kotlinx.coroutines.sync.Semaphore(permits = 2)
+                        val chunkJobs = chunks.mapIndexed { idx, chunkText ->
+                            launch {
+                                semaphore.acquire()
+                                try {
+                                    if (!isActive || sessionToken.get() != myToken) return@launch
+                                    val res = cloudClient.synthesizeStream(
+                                        proxyBaseUrl = settings.cloudTtsProxyUrl,
+                                        authToken = settings.cloudTtsAuthToken,
+                                        text = chunkText,
+                                        voiceName = selectedVoice.id,
+                                        languageCode = decision.targetLanguageTag,
+                                        capabilities = selectedVoice.capabilities,
+                                        speakingRate = settings.speakingSpeed
+                                    ) { seg ->
+                                        if (isActive && sessionToken.get() == myToken) {
+                                            chunkChannels[idx].send(StreamQueueItem.Audio(seg))
+                                        }
+                                    }
+                                    res.onSuccess { summary ->
+                                        chunkChannels[idx].send(StreamQueueItem.ChunkDone(summary))
+                                    }.onFailure { err ->
+                                        chunkChannels[idx].send(
+                                            StreamQueueItem.Failure(err.localizedMessage ?: "Cloud Chirp 3 HD synthesis failed.")
+                                        )
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    chunkChannels[idx].send(
+                                        StreamQueueItem.Failure(e.localizedMessage ?: "Cloud Chirp 3 HD stream error.")
+                                    )
+                                } finally {
+                                    chunkChannels[idx].close()
+                                    semaphore.release()
+                                }
                             }
-                        } finally {
-                            prefetchChannel.close()
                         }
+                        chunkJobs.forEach { it.join() }
                     }
 
                     try {
-                        var playedAny = false
-                        for (synthRes in prefetchChannel) {
+                        var playedAnyAudio = false
+                        var abortedOnError = false
+
+                        for (idx in chunks.indices) {
                             if (!isActive || sessionToken.get() != myToken) {
                                 wasInterrupted = true
                                 break
                             }
-                            val audio = synthRes.getOrNull()
-                            if (audio == null) {
-                                val err = synthRes.exceptionOrNull()?.localizedMessage
-                                    ?: "Premium Neural Voice synthesis failed."
-                                failureReason = "Premium Neural Voice error: $err. Tap 'Switch to Local Device Voice' if you want offline device TTS."
-                                Log.w(TAG, "Strict Premium Neural Voice failure (no silent fallback): $err")
-                                HumeraDiagnosticsLogger.log(
-                                    type = DiagnosticEventType.CLOUD_TTS_RESULT,
-                                    message = "Cloud Chirp 3 HD synthesis failed (strict mode — no silent fallback)",
-                                    severity = DiagnosticSeverity.ERROR,
-                                    metadata = mapOf("error" to err)
-                                )
-                                _runtimeStatus.value = _runtimeStatus.value.copy(
-                                    activeQualityTier = VoiceQualityTier.UNAVAILABLE,
-                                    cloudProxyState = CloudTtsProxyState.ERROR,
-                                    fallbackNotice = failureReason,
-                                    offerLocalFallbackSwitch = true,
-                                    lastError = failureReason
-                                )
-                                producerJob.cancel()
-                                break
-                            }
+                            for (item in chunkChannels[idx]) {
+                                if (!isActive || sessionToken.get() != myToken) {
+                                    wasInterrupted = true
+                                    break
+                                }
+                                when (item) {
+                                    is StreamQueueItem.Failure -> {
+                                        failureReason = "Premium Neural Voice error: ${item.error}. Tap 'Switch to Local Device Voice' if you want offline device TTS."
+                                        abortedOnError = true
+                                        HumeraDiagnosticsLogger.log(
+                                            type = DiagnosticEventType.CLOUD_TTS_RESULT,
+                                            message = "Cloud Chirp 3 HD synthesis failed (strict mode — no silent fallback)",
+                                            severity = DiagnosticSeverity.ERROR,
+                                            metadata = mapOf("error" to item.error)
+                                        )
+                                        _runtimeStatus.value = _runtimeStatus.value.copy(
+                                            activeQualityTier = VoiceQualityTier.UNAVAILABLE,
+                                            cloudProxyState = CloudTtsProxyState.ERROR,
+                                            isVerifiedActive = false,
+                                            fallbackNotice = failureReason,
+                                            offerLocalFallbackSwitch = true,
+                                            lastError = failureReason
+                                        )
+                                        producerJob.cancel()
+                                        break
+                                    }
+                                    is StreamQueueItem.ChunkDone -> {
+                                        totalSynthMs += item.summary.totalLatencyMs
+                                        if (ttsFirstByteMs == null) {
+                                            ttsFirstByteMs = item.summary.firstByteLatencyMs
+                                        }
+                                        streamingUsed = streamingUsed || item.summary.usedStreaming
+                                        HumeraDiagnosticsLogger.log(
+                                            type = DiagnosticEventType.CLOUD_TTS_RESULT,
+                                            message = "Synthesized Chirp 3 HD chunk #${idx + 1}",
+                                            metadata = mapOf(
+                                                "voice" to item.summary.voiceIdUsed,
+                                                "sampleRate" to item.summary.sampleRateHertz.toString(),
+                                                "ttfbMs" to item.summary.firstByteLatencyMs.toString(),
+                                                "latencyMs" to item.summary.totalLatencyMs.toString(),
+                                                "streaming" to item.summary.usedStreaming.toString()
+                                            )
+                                        )
+                                    }
+                                    is StreamQueueItem.Audio -> {
+                                        val seg = item.segment
+                                        if (ttsFirstByteMs == null) {
+                                            ttsFirstByteMs = seg.firstByteLatencyMs
+                                        }
+                                        streamingUsed = streamingUsed || seg.usedStreaming
 
-                            totalSynthMs += audio.latencyMs
-                            sampleRateUsed = audio.sampleRateHertz
-                            if (ttfaMs == null) {
-                                ttfaMs = (System.currentTimeMillis() - turnStartMs).coerceAtLeast(1L)
+                                        val sink = ensurePlaybackSink(seg.sampleRateHertz)
+                                        val processed = withContext(Dispatchers.Default) {
+                                            PcmAudioProcessor.processForPlayback(
+                                                pcmBytes = seg.pcm16Bytes,
+                                                sourceSampleRate = seg.sampleRateHertz,
+                                                channelCount = seg.channelCount,
+                                                targetSampleRate = sink.sampleRateHertz,
+                                                userGainMultiplier = 1.0f,
+                                                applyBoundaryRamp = true
+                                            )
+                                        }
+
+                                        sampleRateUsed = processed.sampleRateHertz
+                                        outputFormatLabel = "PCM16 Mono ${processed.sampleRateHertz}Hz"
+                                        lastInputRmsDbfs = processed.inputAnalysis.rmsDbfs
+                                        lastOutputRmsDbfs = processed.outputAnalysis.rmsDbfs
+                                        lastAppliedGainDb = processed.appliedGainDb
+                                        maxClippingRatio = maxOf(
+                                            maxClippingRatio ?: 0f,
+                                            processed.outputAnalysis.clippingRatio
+                                        )
+
+                                        sink.setVolume(settings.speakingVolume)
+                                        if (ttfaMs == null) {
+                                            val now = System.currentTimeMillis()
+                                            playbackStartClockMs = now
+                                            ttfaMs = (now - turnStartMs).coerceAtLeast(1L)
+                                        }
+                                        _runtimeStatus.value = _runtimeStatus.value.copy(
+                                            outputFormatLabel = outputFormatLabel,
+                                            audioTrackStateLabel = sink.stateLabel
+                                        )
+                                        _audioLevel.value = (processed.outputAnalysis.rmsAmplitude * 3.8f).coerceIn(0.15f, 1f)
+
+                                        val wroteOk = withContext(Dispatchers.IO) {
+                                            sink.writePcm(processed.pcm16MonoBytes) {
+                                                !isActive || sessionToken.get() != myToken
+                                            }
+                                        }
+                                        if (!wroteOk) {
+                                            if (sessionToken.get() != myToken || !isActive) {
+                                                wasInterrupted = true
+                                            } else {
+                                                failureReason = "AudioTrack write failed during playback."
+                                                abortedOnError = true
+                                            }
+                                            break
+                                        }
+                                        playedAnyAudio = true
+                                    }
+                                }
                             }
-                            HumeraDiagnosticsLogger.log(
-                                type = DiagnosticEventType.CLOUD_TTS_RESULT,
-                                message = "Synthesized Chirp 3 HD chunk",
-                                metadata = mapOf(
-                                    "voice" to audio.voiceIdUsed,
-                                    "sampleRate" to audio.sampleRateHertz.toString(),
-                                    "latencyMs" to audio.latencyMs.toString()
-                                )
-                            )
-                            playPcm16WithReusableTrack(
-                                pcmBytes = audio.pcm16Bytes,
-                                sampleRateHertz = audio.sampleRateHertz,
-                                volume = settings.speakingVolume,
-                                token = myToken
-                            )
-                            playedAny = true
+                            if (abortedOnError || wasInterrupted) break
                         }
-                        succeeded = playedAny && failureReason == null && !wasInterrupted
+
+                        // Wait for ACTUAL AudioTrack playback-head drain before marking speech complete!
+                        if (playedAnyAudio && !abortedOnError && !wasInterrupted) {
+                            val drained = withContext(Dispatchers.IO) {
+                                activePlaybackSink?.awaitDrainComplete {
+                                    !isActive || sessionToken.get() != myToken
+                                } ?: false
+                            }
+                            succeeded = drained && sessionToken.get() == myToken
+                            if (!drained && sessionToken.get() != myToken) {
+                                wasInterrupted = true
+                            }
+                        } else {
+                            succeeded = false
+                        }
                     } finally {
                         producerJob.cancel()
-                        stopAndReleaseReusableTrack(drain = succeeded && !wasInterrupted)
+                        chunkChannels.forEach { it.close() }
+                        releasePlaybackSink(immediateStop = wasInterrupted || !succeeded)
                     }
                 } else {
                     // LOCAL_DEVICE_VOICE path
+                    outputFormatLabel = "Android System TTS"
                     var playedAll = true
                     for (chunk in chunks) {
                         if (!isActive || sessionToken.get() != myToken) {
@@ -716,7 +1136,9 @@ class HumeraSpeechOutputController(
                             break
                         }
                         if (ttfaMs == null) {
-                            ttfaMs = (System.currentTimeMillis() - turnStartMs).coerceAtLeast(1L)
+                            val now = System.currentTimeMillis()
+                            playbackStartClockMs = now
+                            ttfaMs = (now - turnStartMs).coerceAtLeast(1L)
                         }
                         val ok = speakChunkWithAndroidTts(
                             chunk = chunk,
@@ -739,14 +1161,30 @@ class HumeraSpeechOutputController(
             } catch (e: Exception) {
                 Log.e(TAG, "Speech playback failed", e)
                 failureReason = "Speech error: ${e.localizedMessage ?: "playback failed"}"
-                _runtimeStatus.value = _runtimeStatus.value.copy(lastError = failureReason)
+                _runtimeStatus.value = _runtimeStatus.value.copy(lastError = failureReason, isVerifiedActive = false)
             } finally {
+                val endClockMs = System.currentTimeMillis()
+                val speechDurMs = playbackStartClockMs?.let { (endClockMs - it).coerceAtLeast(1L) }
                 val metrics = VoiceLatencyMetrics(
+                    aiResponseCompletedAtMs = aiResponseCompletedAtMs,
+                    preprocessingLatencyMs = preprocessingLatencyMs,
+                    ttsRequestStartedAtMs = ttsReqStartMs,
+                    ttsFirstByteLatencyMs = ttsFirstByteMs,
                     timeToFirstAudioMs = ttfaMs,
                     totalSynthesisLatencyMs = if (totalSynthMs > 0L) totalSynthMs else ttfaMs,
+                    totalSpeechDurationMs = speechDurMs,
                     actualProviderUsed = decision.resolvedProvider.id,
                     actualVoiceUsed = selectedVoice?.id.orEmpty().ifBlank { "system_default" },
                     sampleRateHertz = sampleRateUsed,
+                    outputFormatLabel = outputFormatLabel.ifBlank { "Not started" },
+                    audioRouteLabel = audioDiag.routeLabel,
+                    appVolumePercent = appVolPct,
+                    systemMediaVolumePercent = audioDiag.systemMediaVolumePercent,
+                    streamingUsed = streamingUsed,
+                    inputRmsDbfs = lastInputRmsDbfs,
+                    outputRmsDbfs = lastOutputRmsDbfs,
+                    appliedGainDb = lastAppliedGainDb,
+                    clippingRatio = maxClippingRatio,
                     chunkCount = chunks.size,
                     playbackSucceeded = succeeded,
                     interrupted = wasInterrupted,
@@ -757,8 +1195,11 @@ class HumeraSpeechOutputController(
                     message = if (succeeded) "Speech playback completed" else "Speech playback ended (succeeded=$succeeded, interrupted=$wasInterrupted)",
                     metadata = mapOf(
                         "provider" to metrics.actualProviderUsed,
+                        "ttfbMs" to (metrics.ttsFirstByteLatencyMs?.toString() ?: "n/a"),
                         "ttfaMs" to (metrics.timeToFirstAudioMs?.toString() ?: "n/a"),
-                        "totalSynthMs" to (metrics.totalSynthesisLatencyMs?.toString() ?: "n/a")
+                        "durationMs" to (metrics.totalSpeechDurationMs?.toString() ?: "n/a"),
+                        "streaming" to metrics.streamingUsed.toString(),
+                        "route" to metrics.audioRouteLabel
                     )
                 )
                 if (sessionToken.get() == myToken) {
@@ -767,6 +1208,9 @@ class HumeraSpeechOutputController(
                     _runtimeStatus.value = _runtimeStatus.value.copy(
                         isSpeaking = false,
                         isPreviewing = false,
+                        isVerifiedActive = succeeded,
+                        outputFormatLabel = metrics.outputFormatLabel,
+                        audioTrackStateLabel = "IDLE",
                         lastMetrics = metrics
                     )
                     abandonAudioFocus()
@@ -776,112 +1220,34 @@ class HumeraSpeechOutputController(
         }
     }
 
-    /**
-     * Reuses ONE persistent [AudioTrack] across consecutive chunks matching [sampleRateHertz]
-     * so sentence-to-sentence transitions are seamless without pops or hardware re-init latency.
-     */
-    private suspend fun playPcm16WithReusableTrack(
-        pcmBytes: ByteArray,
-        sampleRateHertz: Int,
-        volume: Float,
-        token: Int
-    ) = withContext(Dispatchers.IO) {
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRateHertz,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
-
-        val track = ensureReusableTrack(sampleRateHertz, minBuf)
-        track.setVolume(volume.coerceIn(0.1f, 1.0f))
-        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-            track.play()
-        }
-
-        var offset = 0
-        val step = minBuf
-        while (offset < pcmBytes.size && sessionToken.get() == token) {
-            val count = (pcmBytes.size - offset).coerceAtMost(step)
-            val written = track.write(pcmBytes, offset, count)
-            if (written <= 0) break
-            _audioLevel.value = estimatePcmAmplitude(pcmBytes, offset, written)
-            offset += written
-        }
-    }
-
-    private fun ensureReusableTrack(sampleRateHertz: Int, minBuf: Int): AudioTrack {
-        val existing = reusableAudioTrack
-        if (existing != null && reusableTrackSampleRate == sampleRateHertz &&
-            existing.state == AudioTrack.STATE_INITIALIZED
-        ) {
+    private fun ensurePlaybackSink(preferredSampleRateHertz: Int): PcmPlaybackSink {
+        val existing = activePlaybackSink
+        if (existing != null) {
+            // Reuse ONE single AudioTrack per session across all chunks;
+            // any rate mismatch is seamlessly resampled in PcmAudioProcessor without hardware recreation!
             return existing
         }
-        stopAndReleaseReusableTrack(drain = false)
-
-        val usageAttr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioAttributes.USAGE_ASSISTANT
-        } else {
-            AudioAttributes.USAGE_MEDIA
-        }
-        val created = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(usageAttr)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRateHertz)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        reusableAudioTrack = created
-        reusableTrackSampleRate = sampleRateHertz
+        val created = sinkFactory.create(preferredSampleRateHertz)
+        activePlaybackSink = created
         return created
     }
 
-    private fun stopAndReleaseReusableTrack(drain: Boolean) {
-        val track = reusableAudioTrack
-        reusableAudioTrack = null
-        reusableTrackSampleRate = 0
-        if (track != null) {
+    private fun releasePlaybackSink(immediateStop: Boolean) {
+        val sink = activePlaybackSink
+        activePlaybackSink = null
+        if (sink != null) {
             try {
-                if (!drain) {
-                    track.pause()
-                    track.flush()
+                if (immediateStop) {
+                    sink.stopImmediate()
                 }
-                track.stop()
             } catch (_: Exception) {
             }
             try {
-                track.release()
+                sink.release()
             } catch (_: Exception) {
             }
         }
         _audioLevel.value = 0f
-    }
-
-    private fun estimatePcmAmplitude(bytes: ByteArray, offset: Int, length: Int): Float {
-        if (length < 2) return 0.25f
-        var sumSq = 0.0
-        var count = 0
-        var i = offset
-        while (i + 1 < offset + length) {
-            val lo = bytes[i].toInt() and 0xFF
-            val hi = bytes[i + 1].toInt()
-            val sample = ((hi shl 8) or lo).toDouble() / 32768.0
-            sumSq += sample * sample
-            count++
-            i += 4
-        }
-        val rms = if (count > 0) kotlin.math.sqrt(sumSq / count) else 0.0
-        return (rms * 3.8).toFloat().coerceIn(0.15f, 1f)
     }
 
     private suspend fun speakChunkWithAndroidTts(
@@ -941,12 +1307,8 @@ class HumeraSpeechOutputController(
             engine.language = locale
         }
 
-        val stylePitch = when (settings.voiceStyle) {
-            "Warm & Calm" -> 0.98f
-            "Crisp Jarvis" -> 0.95f
-            else -> 1.02f
-        }
-        engine.setPitch(stylePitch)
+        // Preserve natural voice timbre (pitch = 1.0f avoids robotic formant distortion)
+        engine.setPitch(1.0f)
         engine.setSpeechRate(settings.speakingSpeed.coerceIn(0.65f, 1.55f))
 
         val deferred = CompletableDeferred<Boolean>()
@@ -980,7 +1342,7 @@ class HumeraSpeechOutputController(
         currentUtteranceDeferred?.cancel()
         currentUtteranceDeferred = null
 
-        stopAndReleaseReusableTrack(drain = false)
+        releasePlaybackSink(immediateStop = true)
 
         try {
             tts?.stop()
@@ -989,8 +1351,21 @@ class HumeraSpeechOutputController(
 
         _isSpeaking.value = false
         _audioLevel.value = 0f
-        _runtimeStatus.value = _runtimeStatus.value.copy(isSpeaking = false, isPreviewing = false)
+        _runtimeStatus.value = _runtimeStatus.value.copy(
+            isSpeaking = false,
+            isPreviewing = false,
+            audioTrackStateLabel = "IDLE"
+        )
         abandonAudioFocus()
+    }
+
+    /**
+     * Test-accessible helper to inject discovered cloud voices cleanly in Robolectric/JVM tests.
+     */
+    internal fun setCloudVoicesForTest(voices: List<VoiceProfile>, state: CloudTtsProxyState = CloudTtsProxyState.READY) {
+        cachedCloudVoices = voices
+        currentCloudProxyState = state
+        rebuildCombinedVoices()
     }
 
     private fun resolveTargetLanguage(
@@ -1082,7 +1457,7 @@ class HumeraSpeechOutputController(
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )

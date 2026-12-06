@@ -67,8 +67,10 @@ import com.example.voice.tts.InstalledTtsEngineInfo
 import com.example.voice.tts.TtsProviderType
 import com.example.voice.tts.VoiceGender
 import com.example.voice.tts.VoiceProfile
+import com.example.voice.tts.VoiceQualityTier
 import com.example.voice.tts.VoiceRuntimeStatus
 import com.example.voice.tts.VoiceSampleTexts
+import java.util.Locale
 
 @Composable
 fun VoiceStudioSection(
@@ -93,16 +95,33 @@ fun VoiceStudioSection(
     var proxyTokenDraft by remember(settings.cloudTtsAuthToken) { mutableStateOf(settings.cloudTtsAuthToken) }
 
     val matchingVoices = remember(availableVoices, settings.selectedVoiceLanguage, selectedGender, activeProviderPref) {
-        val langPrefix = settings.selectedVoiceLanguage.substringBefore('-').lowercase()
+        val langPrefix = settings.selectedVoiceLanguage.substringBefore('-').lowercase(Locale.ROOT)
         availableVoices.filter { voice ->
             val providerMatch = voice.provider == activeProviderPref
-            val langMatch = voice.localeTag.lowercase().startsWith(langPrefix)
+            val langMatch = voice.localeTag.lowercase(Locale.ROOT).startsWith(langPrefix)
             providerMatch && langMatch
         }.sortedWith(
             compareByDescending<VoiceProfile> { it.gender == selectedGender }
                 .thenByDescending { it.qualityTier.rank }
                 .thenBy { it.displayName }
         )
+    }
+
+    val statusBadgeText = when {
+        voiceStatus.isVerifiedActive && voiceStatus.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE ->
+            "Verified Active • Chirp 3 HD"
+        voiceStatus.isVerifiedActive ->
+            "Verified Active • Local TTS"
+        voiceStatus.activeQualityTier == VoiceQualityTier.UNAVAILABLE || voiceStatus.offerLocalFallbackSwitch ->
+            "Unavailable"
+        else ->
+            "${voiceStatus.activeQualityTier.label} (Unverified)"
+    }
+    val statusBadgeColor = when {
+        voiceStatus.isVerifiedActive && voiceStatus.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE -> HoloMint
+        voiceStatus.isVerifiedActive -> NeonCyan
+        voiceStatus.activeQualityTier == VoiceQualityTier.UNAVAILABLE || voiceStatus.offerLocalFallbackSwitch -> AlertCrimson
+        else -> AmberWarning
     }
 
     HumeraGlassCard(
@@ -120,15 +139,20 @@ fun VoiceStudioSection(
                 Text("VOICE STUDIO", style = MaterialTheme.typography.labelLarge, color = SolarGold)
             }
             Text(
-                text = voiceStatus.activeQualityTier.label,
+                text = statusBadgeText,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (voiceStatus.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) HoloMint else NeonCyan
+                color = statusBadgeColor
             )
         }
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Active Voice: ${voiceStatus.activeVoiceName} • ${voiceStatus.activeVoiceGender.displayName} • ${voiceStatus.activeLanguageTag}",
+            text = "Current Provider: ${voiceStatus.activeProvider.displayName}",
+            style = MaterialTheme.typography.bodySmall,
+            color = NeonCyan
+        )
+        Text(
+            text = "Selected Voice: ${voiceStatus.activeVoiceName} • ${voiceStatus.activeVoiceGender.displayName} • ${voiceStatus.activeLanguageTag}",
             style = MaterialTheme.typography.bodySmall,
             color = StarlightWhite
         )
@@ -180,35 +204,9 @@ fun VoiceStudioSection(
             Text(voiceStudioBanner, style = MaterialTheme.typography.bodySmall, color = NeonCyan)
         }
 
-        // Live Latency & Quality Telemetry
-        voiceStatus.lastMetrics?.let { metrics ->
-            Spacer(Modifier.height(8.dp))
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ObsidianVoid.copy(alpha = 0.72f))
-                    .border(1.dp, GlassBorderSubtle, RoundedCornerShape(10.dp))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text("VOICE LATENCY TELEMETRY", style = MaterialTheme.typography.labelSmall, color = NeonCyan)
-                Text(
-                    text = "Provider: ${metrics.actualProviderUsed} • Voice: ${metrics.actualVoiceUsed.ifBlank { "default" }}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StarlightWhite
-                )
-                Text(
-                    text = "TTFA: ${metrics.timeToFirstAudioMs?.let { "${it}ms" } ?: "—"} • Synthesis: ${metrics.totalSynthesisLatencyMs?.let { "${it}ms" } ?: "—"} • Chunks: ${metrics.chunkCount}${metrics.sampleRateHertz?.let { " • ${it}Hz" } ?: ""}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MutedSlate
-                )
-            }
-        }
-
         // 1. Explicit Two-Mode Voice Provider Selection
         Spacer(Modifier.height(12.dp))
-        Text("VOICE ARCHITECTURE MODE", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+        Text("1. VOICE PROVIDER MODE", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
         Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -223,7 +221,7 @@ fun VoiceStudioSection(
                     selected = activeProviderPref == provider,
                     accent = SolarGold,
                     onClick = { onUpdateSettings { it.copy(ttsProvider = provider.id, selectedVoiceId = "") } },
-                    modifier = Modifier.testTag("voice_provider_${provider.id.lowercase()}")
+                    modifier = Modifier.testTag("voice_provider_${provider.id.lowercase(Locale.ROOT)}")
                 )
             }
         }
@@ -315,7 +313,7 @@ fun VoiceStudioSection(
                     }
                 }
                 Text(
-                    text = "Strict Premium Guarantee: Zero GCP credentials are bundled in this APK. If the HTTPS proxy is unavailable, Humera reports the exact error instead of silently downgrading to robotic local TTS.",
+                    text = "Strict Premium Guarantee: Zero GCP credentials are bundled in this APK. Supports progressive streaming (/v1/tts/stream) and buffered synthesis (/v1/tts/synthesize) without silent fallback to local TTS.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedSlate
                 )
@@ -324,7 +322,7 @@ fun VoiceStudioSection(
 
         // 3. Gender Selection (Default: Natural Female)
         Spacer(Modifier.height(12.dp))
-        Text("VOICE GENDER (DEFAULT: NATURAL FEMALE)", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+        Text("2. FEMALE / MALE VOICE PREFERENCE", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(VoiceGender.FEMALE, VoiceGender.MALE).forEach { gender ->
@@ -333,14 +331,14 @@ fun VoiceStudioSection(
                     selected = selectedGender == gender,
                     accent = HoloMint,
                     onClick = { onUpdateSettings { it.copy(selectedVoiceGender = gender.id, selectedVoiceId = "") } },
-                    modifier = Modifier.testTag("voice_gender_${gender.id.lowercase()}")
+                    modifier = Modifier.testTag("voice_gender_${gender.id.lowercase(Locale.ROOT)}")
                 )
             }
         }
 
         // 4. Primary Language & Auto-Detection
         Spacer(Modifier.height(12.dp))
-        Text("VOICE LANGUAGE (HI / BN / EN)", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+        Text("3. VOICE LANGUAGE (HI / BN / EN)", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
         Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -352,7 +350,7 @@ fun VoiceStudioSection(
                     selected = settings.selectedVoiceLanguage.equals(tag, ignoreCase = true),
                     accent = NeonCyan,
                     onClick = { onUpdateSettings { it.copy(selectedVoiceLanguage = tag) } },
-                    modifier = Modifier.testTag("voice_lang_${tag.lowercase()}")
+                    modifier = Modifier.testTag("voice_lang_${tag.lowercase(Locale.ROOT)}")
                 )
             }
         }
@@ -365,7 +363,7 @@ fun VoiceStudioSection(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Auto-Detect Reply Language", style = MaterialTheme.typography.titleSmall, color = StarlightWhite)
                 Text(
-                    "Detects Hindi, Bengali, Hinglish, Banglish, and English automatically.",
+                    "Detects Hindi, Bengali, Hinglish, Banglish, and English before synthesis.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MutedSlate
                 )
@@ -377,10 +375,10 @@ fun VoiceStudioSection(
             )
         }
 
-        // 5. Real Live Voice Catalogue Picker
+        // 5. Real Live Voice Catalogue Picker (honest metadata per voice)
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "AVAILABLE VOICES FOR ${settings.selectedVoiceLanguage} (${matchingVoices.size})",
+            text = "4. DISCOVERED VOICES FOR ${settings.selectedVoiceLanguage} (${matchingVoices.size})",
             style = MaterialTheme.typography.labelSmall,
             color = MutedSlate
         )
@@ -426,7 +424,12 @@ fun VoiceStudioSection(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(voice.displayName, style = MaterialTheme.typography.bodyMedium, color = StarlightWhite)
                             Text(
-                                "${voice.qualityTier.label} • ${voice.gender.displayName}${if (voice.isInstalledLocally) " • Offline" else " • Cloud"}",
+                                "ID: ${voice.id} • ${voice.localeTag}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                            Text(
+                                "${voice.provider.id} • ${voice.qualityTier.label} • ${voice.gender.displayName} • ${if (voice.isNetworkRequired) "Network Required" else "On-Device"}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isSelected) NeonCyan else MutedSlate
                             )
@@ -435,7 +438,7 @@ fun VoiceStudioSection(
                             onClick = { onPreviewVoice(voice, voice.localeTag) },
                             modifier = Modifier.testTag("preview_voice_item_${voice.id}")
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "Preview", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Preview ${voice.displayName}", modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -444,7 +447,7 @@ fun VoiceStudioSection(
 
         // 6. Voice Style & Capability-Aware Speed / Volume Controls
         Spacer(Modifier.height(12.dp))
-        Text("VOICE STYLE", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+        Text("5. SPEED & VOLUME CONTROLS", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
         Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -461,16 +464,17 @@ fun VoiceStudioSection(
         }
 
         Spacer(Modifier.height(10.dp))
-        val rateSupported = voiceStatus.activeCapabilities.supportsSpeakingRate
+        val rateSupported = voiceStatus.activeCapabilities.supportsSpeakingRate &&
+            activeProviderPref != TtsProviderType.PREMIUM_NEURAL_VOICE
         Column {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(
-                    text = if (rateSupported) "Speaking Speed" else "Speaking Speed (Native Chirp 3 HD Prosody)",
+                    text = if (rateSupported) "Speaking Speed" else "Speaking Speed (Disabled for Chirp 3 HD)",
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (rateSupported) StarlightWhite else MutedSlate
                 )
                 Text(
-                    text = if (rateSupported) String.format("%.2fx", settings.speakingSpeed) else "Auto",
+                    text = if (rateSupported) String.format(Locale.US, "%.2fx", settings.speakingSpeed) else "Native",
                     style = MaterialTheme.typography.labelMedium,
                     color = if (rateSupported) NeonCyan else MutedSlate
                 )
@@ -488,7 +492,9 @@ fun VoiceStudioSection(
             )
             if (!rateSupported) {
                 Text(
-                    text = voiceStatus.activeCapabilities.capabilityNote,
+                    text = voiceStatus.activeCapabilities.capabilityNote.ifBlank {
+                        "Chirp 3 HD uses native neural prosody; speaking-rate and pitch overrides are disabled."
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = SolarGold
                 )
@@ -497,7 +503,7 @@ fun VoiceStudioSection(
 
         Column {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Speaking Volume", style = MaterialTheme.typography.bodyMedium, color = StarlightWhite)
+                Text("Voice Output Volume (App Gain)", style = MaterialTheme.typography.bodyMedium, color = StarlightWhite)
                 Text("${(settings.speakingVolume * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = NeonCyan)
             }
             Slider(
@@ -512,7 +518,84 @@ fun VoiceStudioSection(
             )
         }
 
-        // 7. Live Multi-Language Sample Previews + Local Voice Pack Installer
+        // 7. Real-Time Audio & Latency Diagnostics Panel
+        Spacer(Modifier.height(10.dp))
+        val metrics = voiceStatus.lastMetrics
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(ObsidianVoid.copy(alpha = 0.78f))
+                .border(1.dp, GlassBorderSubtle, RoundedCornerShape(10.dp))
+                .padding(10.dp)
+                .testTag("voice_diagnostics_panel"),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text("REAL-TIME VOICE & AUDIO DIAGNOSTICS", style = MaterialTheme.typography.labelSmall, color = NeonCyan)
+            VoiceDiagLine("Selected Voice", voiceStatus.activeVoiceId.ifBlank { voiceStatus.activeVoiceName })
+            VoiceDiagLine("Actual Provider Used", metrics?.actualProviderUsed?.ifBlank { null } ?: voiceStatus.activeProvider.id)
+            VoiceDiagLine("Network Status", if (voiceStatus.isOnline) "Online" else "Offline")
+            VoiceDiagLine(
+                "Output Format & Rate",
+                metrics?.outputFormatLabel?.ifBlank { null }
+                    ?: voiceStatus.outputFormatLabel.ifBlank { "Not started" }
+            )
+            VoiceDiagLine("Audio Route", metrics?.audioRouteLabel?.ifBlank { null } ?: voiceStatus.audioRouteLabel)
+            VoiceDiagLine(
+                "Volume & Track State",
+                "App ${(settings.speakingVolume * 100).toInt()}% • Media ${
+                    (metrics?.systemMediaVolumePercent ?: voiceStatus.systemMediaVolumePercent)?.let { "$it%" } ?: "N/A"
+                } • ${voiceStatus.audioTrackStateLabel}"
+            )
+            VoiceDiagLine(
+                "TTFA / First-Byte",
+                "TTFA ${metrics?.timeToFirstAudioMs?.let { "${it}ms" } ?: "—"} • TTFB ${metrics?.ttsFirstByteLatencyMs?.let { "${it}ms" } ?: "—"}"
+            )
+            VoiceDiagLine(
+                "Synthesis & Mode",
+                "Total ${metrics?.totalSynthesisLatencyMs?.let { "${it}ms" } ?: "—"} • ${
+                    when {
+                        metrics == null -> "No turn yet"
+                        metrics.streamingUsed -> "Progressive Stream"
+                        else -> "Chunked Prefetch (${metrics.chunkCount} chunk(s))"
+                    }
+                }"
+            )
+            if (metrics?.inputRmsDbfs != null && metrics.outputRmsDbfs != null) {
+                VoiceDiagLine(
+                    "Signal Loudness",
+                    String.format(
+                        Locale.US,
+                        "%.1f → %.1f dBFS (gain %+.1f dB, clip %.2f%%)",
+                        metrics.inputRmsDbfs,
+                        metrics.outputRmsDbfs,
+                        metrics.appliedGainDb ?: 0f,
+                        (metrics.clippingRatio ?: 0f) * 100f
+                    )
+                )
+            }
+            VoiceDiagLine(
+                "Playback Result",
+                when {
+                    metrics == null -> "Run Test Voice to measure"
+                    metrics.playbackSucceeded -> "Succeeded (${metrics.totalSpeechDurationMs?.let { "${it}ms" } ?: "done"})"
+                    metrics.interrupted -> "Interrupted (barge-in)"
+                    else -> "Failed"
+                },
+                valueColor = when {
+                    metrics == null -> MutedSlate
+                    metrics.playbackSucceeded -> HoloMint
+                    metrics.interrupted -> AmberWarning
+                    else -> AlertCrimson
+                }
+            )
+            val errText = metrics?.errorMessage ?: voiceStatus.lastError
+            if (!errText.isNullOrBlank()) {
+                VoiceDiagLine("Last Synthesis Error", errText, valueColor = AlertCrimson)
+            }
+        }
+
+        // 8. Voice Test & Multi-Language Sample Previews + Local Voice Pack Installer
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
@@ -532,7 +615,7 @@ fun VoiceStudioSection(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(if (voiceStatus.isSpeaking) "Stop Voice Preview" else "Preview Selected Voice")
+                Text(if (voiceStatus.isSpeaking) "Stop Voice Preview" else "Test Voice (${settings.selectedVoiceLanguage})")
             }
         }
 
@@ -544,7 +627,7 @@ fun VoiceStudioSection(
             listOf("en-IN" to "Sample EN", "hi-IN" to "Sample HI", "bn-IN" to "Sample BN").forEach { (lang, label) ->
                 OutlinedButton(
                     onClick = { onPreviewVoice(null, lang) },
-                    modifier = Modifier.testTag("voice_sample_${lang.lowercase()}")
+                    modifier = Modifier.testTag("voice_sample_${lang.lowercase(Locale.ROOT)}")
                 ) {
                     Text(label, style = MaterialTheme.typography.labelSmall)
                 }
@@ -567,6 +650,22 @@ fun VoiceStudioSection(
                 color = MutedSlate
             )
         }
+    }
+}
+
+@Composable
+private fun VoiceDiagLine(
+    label: String,
+    value: String,
+    valueColor: Color = StarlightWhite
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+        Spacer(Modifier.width(8.dp))
+        Text(value, style = MaterialTheme.typography.labelSmall, color = valueColor)
     }
 }
 

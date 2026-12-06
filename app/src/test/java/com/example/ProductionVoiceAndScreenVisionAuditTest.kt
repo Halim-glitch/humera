@@ -586,14 +586,23 @@ class ProductionVoiceAndScreenVisionAuditTest {
         assertTrue(cleaned.contains("Waiting List 12"))
         assertTrue(cleaned.contains("1250 rupees"))
 
-        // Verify WAV header stripping preserves exact sample rate (24000 Hz)
-        val wavHeader = ByteArray(44)
-        wavHeader[0] = 'R'.code.toByte()
-        wavHeader[1] = 'I'.code.toByte()
-        wavHeader[2] = 'F'.code.toByte()
-        wavHeader[3] = 'F'.code.toByte()
-        ByteBuffer.wrap(wavHeader, 24, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(24000)
+        // Verify genuine RIFF/WAVE header parsing preserves exact sample rate (24000 Hz) and PCM payload
         val payload = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val wavHeader = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + payload.size)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM fmt chunk size
+            putShort(1) // PCM format
+            putShort(1) // Mono
+            putInt(24000) // Sample rate
+            putInt(48000) // Byte rate
+            putShort(2) // Block align
+            putShort(16) // Bits per sample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(payload.size)
+        }.array()
         val combined = wavHeader + payload
 
         val (stripped, rate) = CloudChirpTtsClient().stripWavHeaderIfPresent(combined, 16000)

@@ -1324,7 +1324,8 @@ class HumeraAssistantRuntime(
             text = text,
             settings = s,
             explicitLanguageTag = explicitLang,
-            isOnline = online
+            isOnline = online,
+            aiResponseCompletedAtMs = System.currentTimeMillis()
         )
     }
 
