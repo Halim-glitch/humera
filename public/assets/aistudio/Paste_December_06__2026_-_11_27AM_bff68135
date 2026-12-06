@@ -1,0 +1,1039 @@
+# HUMERA ANDROID — HUMAN-LIKE AI VOICE + REAL BACKGROUND ASSISTANT + ANIMATED FLOATING ORB + COMPLETE PERMISSION WIZARD
+
+Act as a Principal Android Engineer, Android Audio/TTS Specialist, Background Service Architect, Jetpack Compose UI/UX Designer, and Android Security & QA Engineer.
+
+## Repository
+
+https://github.com/Halim-glitch/humera
+
+- Branch: `main`
+- Latest commit to inspect: `db24effaf05f3a42cbbb5d73aed52cbda1c51a04`
+- Project: Native Android Kotlin + Jetpack Compose
+- Firebase: STRICTLY PROHIBITED
+
+## Primary objective
+
+Upgrade the existing Humera application so it behaves like a polished, always-available Android AI assistant.
+
+Implement three major improvements:
+
+1. Natural, human-like voice with selectable female and male voices.
+2. Reliable background assistant operation with a continuously animated floating Humera logo/orb.
+3. Complete, professional, guided permission onboarding and permission management.
+
+This is an existing application. Do not rebuild it from scratch.
+
+Preserve the existing Gemini dynamic model discovery, multi-model failover, API key rotation, chat functionality, device automation, Room database, Android Keystore, AccessibilityService, CameraX, MediaProjection, and all other working native Android functionality.
+
+Do not remove or replace working features unnecessarily.
+
+---
+
+# PART 1 — COMPLETE VOICE ENGINE AUDIT
+
+First inspect these files:
+
+- `voice/audio/VoicePipeline.kt`
+- `voice/wakeword/OfflineWakeWordDetector.kt`
+- `ui/HumeraViewModel.kt`
+- `domain/models/HumeraModels.kt`
+- `data/local/HumeraPreferencesRepository.kt`
+- `service/HumeraForegroundService.kt`
+- `ui/settings/SettingsScreen.kt`
+- all relevant Gradle dependencies and resources
+
+## Existing voice problem
+
+The current `HumeraTtsEngine` uses Android `TextToSpeech`.
+
+The current implementation:
+- Does not offer proper female/male voice selection.
+- Uses a fixed pitch.
+- Depends on the default installed TTS engine.
+- Falls back to `Locale.US` when a requested language is unavailable.
+- Does not provide a high-quality neural voice selection experience.
+
+This must be redesigned.
+
+Do not merely increase pitch or speaking speed.
+
+# PART 2 — PREMIUM NATURAL HUMAN-LIKE VOICE
+
+Create a provider-based TTS architecture.
+
+Suggested components:
+
+- `SpeechOutputEngine`
+- `NeuralTtsEngine`
+- `AndroidSystemTtsEngine`
+- `VoiceCatalogManager`
+- `VoicePreferenceManager`
+- `SpeechPlaybackController`
+
+Adapt the naming to the existing architecture.
+
+## Primary voice engine
+
+Implement a premium neural TTS integration using Google Cloud Text-to-Speech Chirp 3 HD voices.
+
+Important:
+- No Firebase.
+- Do not put Google Cloud service-account credentials or privileged Cloud API secrets inside the Android APK.
+- Use a secure HTTPS backend proxy for Cloud TTS.
+- Keep credentials in server-side environment variables or a secure secret store.
+- If a backend endpoint does not exist, implement a configurable provider interface and document the required backend endpoint and deployment steps.
+- Never claim Cloud TTS is operational until the backend has been configured and tested.
+
+Support:
+- Streaming audio synthesis where supported.
+- Low-latency playback.
+- Sentence-level streaming.
+- Audio buffering.
+- Playback cancellation.
+- Automatic fallback to a locally installed Android TTS voice when online synthesis is unavailable.
+
+## Voice selection
+
+Provide selectable voices:
+
+- Female
+- Male
+- Available voice variations
+- Language-specific voice catalogue
+
+Default selection: a natural-sounding female voice.
+
+Support these languages:
+
+- Hindi (India): `hi-IN`
+- Bengali (India): `bn-IN`
+- English (India): `en-IN`
+- English (US): `en-US`
+
+Use the actual voice catalogue returned by the TTS provider.
+
+Examples of possible female Chirp 3 HD voices include:
+- Kore
+- Aoede
+- Leda
+- Zephyr
+- Achernar
+- Autonoe
+- Callirrhoe
+
+Do not hardcode a voice as available without checking the provider catalogue.
+
+## Voice settings screen
+
+Create a dedicated premium Voice Studio section.
+
+Include:
+
+1. Voice provider selection.
+2. Female/Male selection.
+3. Voice name selection.
+4. Language selection.
+5. Auto language detection.
+6. Speaking speed, where supported.
+7. Voice style controls, where supported.
+8. Voice preview button.
+9. Stop preview button.
+10. Selected voice indicator.
+11. Voice availability status.
+12. Download/install instructions for local voices when needed.
+13. Online/offline voice fallback status.
+
+Provide sample preview sentences in Hindi, Bengali and English.
+
+Allow the user to listen to a voice before saving it.
+
+Save the selected voice ID, language and provider in DataStore.
+
+Preserve the voice choice after app restart.
+
+## Natural speech requirements
+
+The output should sound conversational rather than like a basic robotic screen reader.
+
+Improve:
+
+- Natural punctuation pauses.
+- Sentence boundaries.
+- Hindi and Bengali pronunciation.
+- Hinglish language handling.
+- English pronunciation.
+- Numbers, dates and currency pronunciation.
+- Acronym handling.
+- Conversational emphasis.
+- Appropriate response speed.
+- Smooth audio transitions.
+- Interruption and barge-in behavior.
+
+Use provider-supported speech controls only.
+
+Important: Chirp 3 HD does not support the same SSML, speaking-rate and pitch parameters as Neural2. Do not send unsupported controls to the provider. Use the correct capability metadata for each voice family.
+
+For local Android TTS:
+- Enumerate installed engines.
+- Enumerate available `Voice` objects.
+- Check language availability.
+- Check voice quality and latency.
+- Allow users to preview and select an installed voice.
+- Do not silently use an English voice to read Hindi or Bengali text.
+
+If a natural-quality voice is unavailable, clearly show the fallback status instead of pretending the premium voice is active.
+
+## Voice language detection
+
+Implement robust script and language detection.
+
+Examples:
+
+- Hindi text → Hindi voice.
+- Bengali text → Bengali voice.
+- English text → English voice.
+- Mixed Hindi-English → appropriate language-aware speech handling.
+- Mixed Bengali-English → appropriate language-aware speech handling.
+
+Do not use a fixed English locale for all unknown text.
+
+Avoid breaking existing `assistantLanguage` settings.
+
+## Voice performance
+
+The application should:
+- Start speaking as soon as a usable audio chunk is available.
+- Avoid waiting for the entire long response before starting playback when streaming is supported.
+- Avoid duplicated sentences.
+- Avoid cutting off the final sentence.
+- Stop immediately when the user interrupts.
+- Correctly manage AudioFocus.
+- Release audio resources when playback finishes.
+- Resume the correct listening state after speech ends.
+
+Test audio playback on real Android devices.
+
+---
+
+# PART 3 — BACKGROUND ASSISTANT ARCHITECTURE
+
+Inspect:
+
+- `service/HumeraForegroundService.kt`
+- `floating/overlay/FloatingBubbleController.kt`
+- `voice/wakeword/OfflineWakeWordDetector.kt`
+- `voice/audio/VoicePipeline.kt`
+- `ui/HumeraViewModel.kt`
+- `MainActivity.kt`
+- `AndroidManifest.xml`
+
+## Existing problem
+
+The application already has:
+- A foreground service.
+- A local wake-word detector.
+- A floating animated bubble.
+- A service notification.
+
+However, these features are not a complete background assistant experience.
+
+Currently:
+- Voice activation defaults to disabled.
+- Floating bubble defaults to disabled.
+- A wake phrase requires an enrolled acoustic sample.
+- A wake event opens `MainActivity`.
+- Command handling is closely connected to the Activity/ViewModel lifecycle.
+- Background service startup needs more reliable initialization and state handling.
+
+Fix the actual architecture.
+
+## Required architecture
+
+Implement a shared application-level assistant runtime.
+
+Suggested architecture:
+
+`HumeraApplication`
+    → `HumeraAssistantRuntime`
+        → `HumeraForegroundService`
+        → `HumeraSpeechEngine`
+        → `HumeraWakeWordEngine`
+        → `HumeraAiEngine`
+        → `TaskOrchestrator`
+        → `HumeraTtsEngine`
+        → `FloatingBubbleController`
+
+Both the foreground Activity and background Service must use the same runtime and state.
+
+Do not create competing microphone sessions.
+
+Do not maintain duplicate independent AI command execution pipelines.
+
+The service must be able to process a valid voice command without requiring the chat screen to remain open.
+
+## Background workflow
+
+Required expected behavior:
+
+1. User opens Humera.
+2. User completes the guided setup.
+3. User enables Background Assistant.
+4. Humera starts its foreground service while the Activity is visible.
+5. Android displays the ongoing assistant notification.
+6. The animated floating Humera orb appears.
+7. User presses Home or leaves the application.
+8. The application UI closes or moves to the background.
+9. The foreground service continues while Android permits it.
+10. The offline wake-word engine listens locally.
+11. User says the configured wake phrase.
+12. Humera detects the wake phrase.
+13. The wake-word microphone session is paused cleanly.
+14. Humera captures the following command.
+15. The AI runtime processes the command.
+16. TaskOrchestrator executes permitted native Android actions.
+17. Humera responds through the selected TTS voice.
+18. The floating orb changes its visual state during the operation.
+19. After completion, Humera returns to wake-word standby.
+
+The user should not have to manually reopen the application for every command.
+
+Do not automatically open `MainActivity` for every wake event.
+
+Open the main interface only when the user taps the orb, explicitly requests it, or a visible confirmation screen is required.
+
+## Foreground service lifecycle
+
+Fix and validate:
+
+- `onCreate()`
+- `onStartCommand()`
+- `onDestroy()`
+- Service restart behavior.
+- Settings initialization race conditions.
+- Microphone foreground-service type.
+- Notification creation.
+- Service pause/resume.
+- Service stop.
+- Microphone ownership.
+- AudioRecord cleanup.
+- Coroutine cancellation.
+- Process recreation.
+
+### Critical initialization issue to investigate
+
+`latestSettings` is initialized with default settings.
+
+The service starts collecting DataStore settings asynchronously.
+
+`onStartCommand()` may call `startForegroundSafely()` before the actual saved settings have been loaded.
+
+This can cause the service to select an incorrect foreground-service type before microphone wake detection begins.
+
+Fix this.
+
+The service must:
+- Load a valid saved settings snapshot before selecting its required foreground-service type.
+- Start foreground promptly within Android's required time.
+- Declare the correct active service types.
+- Add the microphone type only when all required conditions are satisfied.
+- Handle `SecurityException` and `ForegroundServiceStartNotAllowedException`.
+- Display a meaningful status when microphone service activation is blocked.
+- Never pretend microphone listening is active when it is not.
+
+Use the correct Android version checks.
+
+Do not bypass Android foreground-service restrictions.
+
+## Background reliability
+
+Support:
+
+- Home button.
+- Screen off.
+- Lock screen where Android permits.
+- Activity recreation.
+- Activity task removal.
+- Service recreation where supported.
+- Battery optimization diagnostics.
+- Notification pause/resume.
+- Manual stop.
+
+Do not silently stop the service when the Activity is destroyed.
+
+Do not implement a restart loop that violates Android background execution rules.
+
+IMPORTANT:
+
+Android force-stop, user revocation of microphone permission, system restrictions, and certain manufacturer battery-management policies can stop background operation.
+
+Do not claim that Humera can bypass force-stop or guarantee continuous operation after the user force-stops it.
+
+Provide accurate background status and recovery instructions.
+
+---
+
+# PART 4 — TRUE FLOATING HUMERA ORB
+
+The application already has `FloatingCoreView` and `HumeraHolographicCore`.
+
+Preserve and improve them.
+
+## Required appearance
+
+When Background Assistant is enabled and the user grants overlay permission, the Humera logo should remain visible over other applications.
+
+It should look like a premium animated AI assistant.
+
+Design:
+- Circular holographic core.
+- Rotating outer ring.
+- Counter-rotating inner ring.
+- Smooth breathing glow.
+- Orbiting particles.
+- Subtle neon cyan.
+- Blue and violet accents.
+- Gold highlights.
+- Premium dark glass effect.
+
+Do not show a plain Android icon.
+
+Do not display a static image in place of the actual animated orb.
+
+## State-based animation
+
+Create different visual states:
+
+IDLE:
+- Slow rotating rings.
+- Gentle breathing animation.
+
+LISTENING:
+- Green/cyan sound-reactive waveform.
+- Smooth microphone listening indicator.
+
+THINKING:
+- Purple energy rotation.
+- Slightly faster orbital motion.
+
+CONNECTING:
+- Amber and cyan transition.
+
+EXECUTING:
+- Dynamic progress ring.
+
+SPEAKING:
+- Audio-reactive pulsing waveform.
+- Smooth glow.
+
+ERROR:
+- Red warning animation.
+- Clear recovery state.
+
+PAUSED:
+- Dimmed orb.
+- Pause indicator.
+
+## Floating interactions
+
+Support:
+
+- Single tap: open Humera.
+- Double tap: activate voice capture when permitted.
+- Long press: open quick controls/settings.
+- Drag: reposition.
+- Edge snapping.
+- Dismiss by dragging to the designated dismiss area.
+- Save position.
+- Restore position after service recreation.
+- Respect screen boundaries.
+- Avoid blocking critical Android system controls.
+
+The orb should be responsive and lightweight.
+
+Do not consume excessive CPU or battery while idle.
+
+Use a low-power animation mode when the screen is off or the device is in power-saving mode.
+
+## Important
+
+The orb must remain available when the Activity is not visible, provided the user enabled the service and overlay permission is still granted.
+
+The orb should not disappear simply because the user pressed Home or left the app.
+
+---
+
+# PART 5 — IMPROVE WAKE-WORD DETECTION
+
+Inspect `OfflineWakeWordDetector.kt`.
+
+The current implementation uses:
+- AudioRecord.
+- 16 kHz mono PCM.
+- Eight-band Goertzel spectral features.
+- Dynamic Time Warping.
+- User-enrolled voice templates.
+
+This is a lightweight prototype, not a production-grade neural keyword-spotting model.
+
+Improve reliability.
+
+Requirements:
+
+1. Support multiple enrollment samples.
+2. Improve voice sample quality checks.
+3. Add noise-level calibration.
+4. Improve voice activity detection.
+5. Reduce false wake triggers.
+6. Reduce missed wake phrases.
+7. Add a cooldown after detection.
+8. Prevent duplicate triggers.
+9. Ensure microphone ownership is released before command capture.
+10. Recover from AudioRecord failures.
+11. Handle Bluetooth audio route changes.
+12. Handle microphone permission revocation.
+13. Expose wake confidence and diagnostic status.
+
+Evaluate a genuine on-device keyword spotting model using a suitable TFLite or ONNX implementation.
+
+Keep detection local and offline.
+
+Do not silently send background microphone audio to a cloud service for wake-word detection.
+
+If the existing DSP detector is retained as a fallback, make its limitations explicit.
+
+Do not label the current implementation as 100% accurate.
+
+Create a wake-word calibration screen.
+
+The user should be able to:
+- Select a wake phrase.
+- Record several samples.
+- Test the phrase.
+- Adjust sensitivity.
+- Clear samples.
+- See whether the wake detector is actually running.
+
+---
+
+# PART 6 — COMPLETE PERMISSION ONBOARDING WIZARD
+
+Inspect:
+
+- `core/permissions/PermissionStatusTracker.kt`
+- `MainActivity.kt`
+- `SettingsScreen.kt`
+- `AndroidManifest.xml`
+- `DeviceControlManager.kt`
+- `HumeraForegroundService.kt`
+- Accessibility service configuration
+- Notification listener service
+
+The existing permission cards are not enough.
+
+Create a complete guided onboarding experience.
+
+## Main setup experience
+
+On first launch, display a premium setup screen:
+
+"HUMERA SYSTEM SETUP"
+
+Subtitle:
+"Let's prepare your personal AI assistant."
+
+Show a clear setup progress indicator.
+
+Example:
+- Step 1: Essential permissions.
+- Step 2: Voice assistant.
+- Step 3: Floating orb.
+- Step 4: Automation permissions.
+- Step 5: Optional screen and camera features.
+- Step 6: Final verification.
+
+Use animated permission cards and clear descriptions.
+
+## Essential permissions
+
+Request the relevant runtime permissions together where Android allows:
+
+- Microphone.
+- Camera, if the user enables camera features.
+- Notifications, on Android versions where required.
+
+Use `ActivityResultContracts.RequestMultiplePermissions()` for appropriate runtime permissions.
+
+Do not launch multiple overlapping permission requests.
+
+Handle partial grants correctly.
+
+Do not assume all permissions were granted just because one callback succeeded.
+
+## Special Android permissions
+
+Provide a guided sequential setup for:
+
+1. Display over other apps.
+2. Accessibility Service.
+3. Notification Listener.
+4. Battery optimization settings.
+5. Default Digital Assistant role, where supported and applicable.
+6. Screen capture consent, only when the user enables Screen Vision.
+7. Any additional special permission required by an existing feature.
+
+These permissions require different Android settings pages or system consent flows.
+
+Do not falsely claim they can all be granted through one system popup.
+
+After the user returns from each settings screen:
+- Re-check the actual permission state.
+- Update the UI.
+- Mark the step complete only after verification.
+- Continue to the next pending step.
+
+## Permission categories
+
+Separate permissions into:
+
+### Required for basic voice assistant
+- Microphone.
+- Internet for online Gemini requests.
+- Notifications where required for the persistent assistant service.
+
+### Required for background floating assistant
+- Display over other apps.
+- Microphone.
+- Appropriate foreground service eligibility.
+- Notification visibility.
+
+### Required for automation
+- Accessibility Service.
+
+### Optional features
+- Camera.
+- Notification Listener.
+- Screen Capture.
+- Default Digital Assistant role.
+- Battery optimization exemption where appropriate.
+
+Do not force the user to grant optional permissions to use basic chat.
+
+## Permission dashboard
+
+Create a detailed professional permission center.
+
+Each permission card should show:
+
+- Icon.
+- Permission title.
+- What it does.
+- Why Humera needs it.
+- Whether it is essential or optional.
+- Current status.
+- Last verification.
+- Action button.
+- Recovery instructions.
+
+Statuses:
+
+- Granted.
+- Not granted.
+- Needs setup.
+- Restricted.
+- Temporarily unavailable.
+- Permission revoked.
+- Requires user action.
+
+Add:
+- Overall permission completion percentage.
+- Required permissions completed.
+- Optional permissions completed.
+- Verify all permissions button.
+- Continue setup button.
+- Re-open settings button.
+
+## Important permission verification
+
+Fix the current notification status logic.
+
+Notification permission and Notification Listener access are different capabilities.
+
+Display them as separate statuses.
+
+Do not hardcode the default assistant role as permanently restricted.
+
+Detect the actual supported role state where Android provides an applicable role API.
+
+Re-check permission status when the Activity returns to the foreground.
+
+---
+
+# PART 7 — PERMISSION UI DESIGN
+
+Create a premium permission setup interface.
+
+Design:
+- Dark navy background.
+- Glassmorphism cards.
+- Neon cyan accents.
+- Gold progress indicators.
+- Smooth transitions.
+- Large clear icons.
+- Clear labels.
+- Proper spacing.
+- Readable descriptions.
+- Responsive mobile-first layout.
+
+Create separate visual cards for:
+
+1. Microphone.
+2. Notifications.
+3. Floating overlay.
+4. Accessibility.
+5. Camera.
+6. Screen capture.
+7. Battery settings.
+8. Default assistant.
+
+Add a visual explanation before opening sensitive Android settings.
+
+For Accessibility, explain exactly what Humera can do, what data it can inspect, and that the user remains in control.
+
+Never request permissions silently.
+
+Never use deceptive language to make optional permissions look mandatory.
+
+Do not use permissions unrelated to the enabled features.
+
+---
+
+# PART 8 — ONE-TAP ASSISTANT ACTIVATION
+
+Create a primary action:
+
+"ENABLE BACKGROUND HUMERA"
+
+When the user taps it:
+
+1. Check microphone permission.
+2. Check notification permission where required.
+3. Check overlay permission.
+4. Check wake-word enrollment.
+5. Check foreground-service eligibility.
+6. Check required notification channel.
+7. Start the foreground service from the visible Activity.
+8. Verify service startup.
+9. Show the floating orb.
+10. Start local wake-word detection.
+11. Verify that the microphone is actually active.
+12. Update the setup dashboard.
+
+If a step is missing, take the user directly to that step.
+
+Do not mark setup complete until the actual state is verified.
+
+Provide:
+- Enable.
+- Pause.
+- Resume.
+- Stop.
+- Disable floating orb.
+
+The user must always be able to stop background listening.
+
+---
+
+# PART 9 — BACKGROUND COMMAND EXECUTION WITHOUT OPENING THE UI
+
+This is essential.
+
+The current wake handler opens `MainActivity`.
+
+Change the architecture so a background wake event can be processed by the shared assistant runtime without opening the full UI.
+
+Required flow:
+
+Offline wake detection
+    → Pause wake detector
+    → Capture spoken command
+    → Convert speech to text
+    → Call Gemini AI
+    → Apply safety validation
+    → Execute permitted Android-native actions
+    → Speak the response
+    → Update floating orb state
+    → Re-arm wake detection
+
+The app should not open the full Activity for every command.
+
+Use the existing:
+- GeminiAiEngine.
+- TaskOrchestrator.
+- AccessibilityController.
+- Room database.
+- Android Keystore API key storage.
+- TTS system.
+
+Avoid duplicating business logic.
+
+Ensure only one microphone capture session runs at a time.
+
+For sensitive actions, keep the existing confirmation requirements.
+
+Never execute destructive or sensitive actions merely because an AI response contains an action.
+
+If an action needs visible user confirmation, open the relevant UI and request it.
+
+---
+
+# PART 10 — BACKGROUND NOTIFICATION
+
+Improve the ongoing notification.
+
+It should display:
+
+Title:
+HUMERA AI ASSISTANT
+
+States:
+- Background assistant active.
+- Wake-word listening.
+- Listening to command.
+- Thinking.
+- Executing task.
+- Speaking.
+- Paused.
+- Error.
+
+Actions:
+- Open.
+- Pause.
+- Resume.
+- Stop.
+
+Use the actual Humera notification icon instead of a generic system icon where possible.
+
+Update the notification when assistant state changes.
+
+Do not create duplicate notification channels or notifications.
+
+Do not hide the foreground-service notification while microphone listening is active.
+
+---
+
+# PART 11 — SETTINGS SCREEN REDESIGN
+
+Reorganize Settings into clear sections:
+
+1. AI Models & API Keys.
+2. Voice Studio.
+3. Background Assistant.
+4. Wake Word.
+5. Floating Humera Orb.
+6. Permissions Center.
+7. Automation.
+8. Privacy & Security.
+9. Diagnostics.
+
+Create consistent reusable components.
+
+The Voice Studio should have its own dedicated premium design.
+
+The Background Assistant section should clearly show:
+
+- Service running.
+- Wake-word status.
+- Microphone status.
+- Floating orb status.
+- Notification status.
+- Last successful wake event.
+- Last background error.
+
+Do not show fake active statuses.
+
+---
+
+# PART 12 — ANDROID VERSION AND DEVICE COMPATIBILITY
+
+Test behavior across:
+
+- Android 12.
+- Android 13.
+- Android 14.
+- Android 15.
+- Newer supported Android versions.
+
+Check:
+
+- Foreground service restrictions.
+- Microphone foreground-service type.
+- Notification permission.
+- Overlay permission.
+- Accessibility binding.
+- MediaProjection consent.
+- Battery optimization.
+- Process recreation.
+- Task removal.
+- Screen lock.
+- Bluetooth headset routing.
+- Audio focus.
+- Doze mode.
+- Manufacturer-specific battery management.
+
+Do not bypass Android security or background execution rules.
+
+Do not use hidden APIs or root-only tricks.
+
+Do not promise that an app can remain active after the user explicitly force-stops it.
+
+---
+
+# PART 13 — TESTING
+
+Create automated tests.
+
+## Voice tests
+
+- Female voice selection.
+- Male voice selection.
+- Hindi voice.
+- Bengali voice.
+- English voice.
+- Missing voice fallback.
+- Invalid voice ID.
+- Voice preview.
+- Voice preference persistence.
+- Speech interruption.
+- Audio focus.
+- Streaming playback.
+- Audio buffer handling.
+- TTS initialization failure.
+
+## Background service tests
+
+- Start service from visible Activity.
+- Service startup with saved settings.
+- Microphone foreground-service type.
+- Floating orb creation.
+- Orb removal.
+- Pause/resume.
+- Stop.
+- Activity destroyed while service remains active.
+- Activity task removal.
+- Process recreation where supported.
+- Wake detection.
+- Command capture.
+- AI response.
+- TTS playback.
+- Wake re-arming.
+- Microphone ownership.
+- Duplicate wake prevention.
+
+## Permission tests
+
+- All runtime permissions granted.
+- Partial runtime permission grants.
+- Permission denied.
+- Permission permanently denied.
+- Overlay disabled.
+- Accessibility disabled.
+- Notification listener disabled.
+- Battery settings unchanged.
+- Screen capture revoked.
+- Permission revoked after initial setup.
+- Re-check after returning from Android Settings.
+
+## UI tests
+
+- First launch onboarding.
+- Setup progress.
+- Permission cards.
+- Voice Studio.
+- Voice preview.
+- Background Assistant activation.
+- Floating Orb controls.
+- Settings navigation.
+- Small screen.
+- Large font scaling.
+- Landscape.
+
+## Build validation
+
+Run:
+
+`./gradlew clean`
+
+`./gradlew testDebugUnitTest`
+
+`./gradlew lintDebug`
+
+`./gradlew assembleDebug`
+
+Fix blocking compilation and lint errors.
+
+Add GitHub Actions CI if no appropriate workflow exists.
+
+Do not claim tests passed unless they were actually executed.
+
+Real-device audio, microphone, battery and background tests must be clearly marked as device tests.
+
+---
+
+# PART 14 — DELIVERY REQUIREMENTS
+
+Create a feature branch:
+
+`feature/humera-natural-voice-background-assistant`
+
+Do not modify main directly.
+
+Implement real code changes.
+
+Provide meaningful commits.
+
+At completion, report:
+
+1. Exact files modified.
+2. Existing voice engine problems found.
+3. New TTS architecture.
+4. Available female and male voices.
+5. Hindi/Bengali/English voice test results.
+6. Selected default voice.
+7. Background service changes.
+8. Floating orb improvements.
+9. Wake-word detection improvements.
+10. Permission onboarding changes.
+11. Android compatibility results.
+12. Automated test results.
+13. Device test limitations.
+14. Build result.
+15. APK location if generated.
+16. Backend configuration required for premium neural TTS.
+17. Remaining limitations.
+
+Do not merge into main without approval.
+
+# FINAL ACCEPTANCE CRITERIA
+
+Humera should:
+
+- Speak using a natural, premium female voice by default.
+- Allow users to choose other female and male voices.
+- Pronounce Hindi, Bengali and English correctly using appropriate voices.
+- Preserve voice preferences after restart.
+- Keep the foreground assistant service active when the user leaves the app, within Android's supported rules.
+- Display an animated floating Humera orb when enabled.
+- Detect the wake phrase locally.
+- Process background commands without unnecessarily opening the full Activity.
+- Show accurate background and microphone status.
+- Provide a complete guided permission setup.
+- Verify permissions rather than assuming they were granted.
+- Preserve all existing Gemini and native Android functionality.
+
+NO FIREBASE.
+NO FAKE BACKGROUND STATUS.
+NO FAKE VOICE SELECTION.
+NO DUMMY PERMISSION BUTTONS.
+NO SILENT PERMISSION REQUESTS.
+NO ROBOTIC DEFAULT VOICE AS THE UNDISCLOSED PREMIUM VOICE.
+REAL KOTLIN IMPLEMENTATION ONLY.

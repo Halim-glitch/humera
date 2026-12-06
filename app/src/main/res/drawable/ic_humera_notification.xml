@@ -1,0 +1,27 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Outer orbital halo -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,2.5 A9.5,9.5 0 1,1 2.5,12 A9.5,9.5 0 1,1 12,2.5 Z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#FFFFFF" />
+    <!-- Inner orbital ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,6 A6,6 0 1,1 6,12"
+        android:strokeWidth="1.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Central holographic core dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,9.2 A2.8,2.8 0 1,1 9.2,12 A2.8,2.8 0 0,1 12,9.2 Z" />
+    <!-- Orbiting satellite node -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M18.4,6.4 A1.3,1.3 0 1,1 17.1,7.7 A1.3,1.3 0 0,1 18.4,6.4 Z" />
+</vector>

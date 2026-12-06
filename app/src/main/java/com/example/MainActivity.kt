@@ -13,25 +13,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.ChatBubble
@@ -80,6 +74,7 @@ import com.example.ui.camera.CameraAiScreen
 import com.example.ui.conversation.ConversationScreen
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.devicecontrol.DeviceControlScreen
+import com.example.ui.onboarding.PermissionOnboardingWizard
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.theme.AbyssalNavy
 import com.example.ui.theme.AlertCrimson
@@ -170,6 +165,7 @@ private fun HumeraRootApp(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var currentTab by remember { mutableStateOf(HumeraTab.HOME) }
+    var showSetupWizardManually by remember { mutableStateOf(false) }
 
     val assistantState by vm.assistantState.collectAsStateWithLifecycle()
     val audioLevel by vm.audioLevel.collectAsStateWithLifecycle()
@@ -186,13 +182,23 @@ private fun HumeraRootApp(
     val installedApps by vm.installedApps.collectAsStateWithLifecycle()
     val activeNotifications by vm.activeNotifications.collectAsStateWithLifecycle()
     val permissions by vm.permissionStatuses.collectAsStateWithLifecycle()
+    val permissionSummary by vm.permissionSummary.collectAsStateWithLifecycle()
     val isAccessibilityConnected by vm.isAccessibilityConnected.collectAsStateWithLifecycle()
     val isScreenProjectionActive by vm.isScreenProjectionActive.collectAsStateWithLifecycle()
     val isForegroundServiceRunning by vm.isForegroundServiceRunning.collectAsStateWithLifecycle()
+    val isServicePaused by vm.isServicePaused.collectAsStateWithLifecycle()
     val isWakeStandbyActive by vm.isWakeStandbyActive.collectAsStateWithLifecycle()
     val wakeStatusMessage by vm.wakeStatusMessage.collectAsStateWithLifecycle()
+    val isBubbleVisible by vm.isBubbleVisible.collectAsStateWithLifecycle()
+    val isMicrophoneActiveInBackground by vm.isMicrophoneActiveInBackground.collectAsStateWithLifecycle()
+    val foregroundServiceTypeLabel by vm.foregroundServiceTypeLabel.collectAsStateWithLifecycle()
+    val lastWakeEventAtMs by vm.lastWakeEventAtMs.collectAsStateWithLifecycle()
+    val lastWakeConfidence by vm.lastWakeConfidence.collectAsStateWithLifecycle()
+    val lastBackgroundError by vm.lastBackgroundError.collectAsStateWithLifecycle()
     val enrolledWakeTemplateCount by vm.enrolledWakeTemplateCount.collectAsStateWithLifecycle()
+    val wakeNoiseFloorRms by vm.wakeNoiseFloorRms.collectAsStateWithLifecycle()
     val isEnrollingWakeWord by vm.isEnrollingWakeWord.collectAsStateWithLifecycle()
+    val isTestingWakeWord by vm.isTestingWakeWord.collectAsStateWithLifecycle()
     val wakeEnrollmentBanner by vm.wakeEnrollmentBanner.collectAsStateWithLifecycle()
     val apiKeys by vm.apiKeys.collectAsStateWithLifecycle()
     val totalTokensUsed by vm.totalTokensUsed.collectAsStateWithLifecycle()
@@ -209,6 +215,11 @@ private fun HumeraRootApp(
     val modelTestBanner by vm.modelTestBanner.collectAsStateWithLifecycle()
     val isTestingModel by vm.isTestingModel.collectAsStateWithLifecycle()
     val lastFailedPrompt by vm.lastFailedPrompt.collectAsStateWithLifecycle()
+    val voiceRuntimeStatus by vm.voiceRuntimeStatus.collectAsStateWithLifecycle()
+    val availableVoices by vm.availableVoices.collectAsStateWithLifecycle()
+    val installedTtsEngines by vm.installedTtsEngines.collectAsStateWithLifecycle()
+    val isRefreshingCloudVoices by vm.isRefreshingCloudVoices.collectAsStateWithLifecycle()
+    val voiceStudioBanner by vm.voiceStudioBanner.collectAsStateWithLifecycle()
 
     val nowMs = System.currentTimeMillis()
     val healthyKeyCount = apiKeys.count {
@@ -227,7 +238,13 @@ private fun HumeraRootApp(
         }
     }
 
-    // Runtime permission launchers
+    // Runtime & System ActivityResult Launchers
+    val multiplePermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        vm.refreshPermissionsAndTelemetry()
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -247,11 +264,31 @@ private fun HumeraRootApp(
         vm.refreshPermissionsAndTelemetry()
     }
 
+    val roleRequestLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        vm.refreshPermissionsAndTelemetry()
+    }
+
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             vm.startScreenCaptureService(result.resultCode, result.data!!)
+        }
+    }
+
+    fun requestEssentialRuntimePermissions() {
+        val toRequest = buildList {
+            if (!vm.permissionTracker.hasMicrophonePermission()) add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !vm.permissionTracker.hasNotificationPermission()) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (toRequest.isNotEmpty()) {
+            multiplePermissionsLauncher.launch(toRequest.toTypedArray())
+        } else {
+            vm.refreshPermissionsAndTelemetry()
         }
     }
 
@@ -264,6 +301,36 @@ private fun HumeraRootApp(
         }
     }
 
+    fun handlePermissionAction(permId: String) {
+        when (permId) {
+            "microphone" -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            "camera" -> cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            "notifications" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !vm.permissionTracker.hasNotificationPermission()) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    vm.deviceControl.openAppNotificationSettings()
+                }
+            }
+            "notification_listener" -> vm.deviceControl.openNotificationListenerSettings()
+            "accessibility" -> vm.deviceControl.openAccessibilitySettings()
+            "overlay" -> vm.deviceControl.openOverlayPermissionSettings()
+            "screen_capture" -> {
+                if (isScreenProjectionActive) vm.stopScreenCaptureService()
+                else requestScreenProjectionOrAnalyze()
+            }
+            "battery" -> vm.deviceControl.openBatteryOptimizationSettings()
+            "assistant_role" -> {
+                val roleIntent = vm.permissionTracker.createAssistantRoleRequestIntent()
+                if (roleIntent != null) {
+                    roleRequestLauncher.launch(roleIntent)
+                } else {
+                    vm.deviceControl.openDefaultAssistantSettings()
+                }
+            }
+        }
+    }
+
     fun triggerMicWithPermissionCheck() {
         if (vm.permissionTracker.hasMicrophonePermission()) {
             vm.toggleVoiceListening()
@@ -272,7 +339,7 @@ private fun HumeraRootApp(
         }
     }
 
-    // Refresh permissions & telemetry whenever user returns from Android Settings
+    // Re-verify all permissions & telemetry whenever user returns from Android Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -298,11 +365,38 @@ private fun HumeraRootApp(
         }
     }
 
-    BackHandler(enabled = currentTab != HumeraTab.HOME && !showCameraOverlay) {
+    val shouldShowWizard = !settings.onboardingCompleted || showSetupWizardManually
+
+    BackHandler(enabled = showSetupWizardManually) {
+        showSetupWizardManually = false
+    }
+
+    BackHandler(enabled = !shouldShowWizard && currentTab != HumeraTab.HOME && !showCameraOverlay) {
         currentTab = HumeraTab.HOME
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        if (shouldShowWizard) {
+            PermissionOnboardingWizard(
+                settings = settings,
+                permissions = permissions,
+                summary = permissionSummary,
+                voiceStatus = voiceRuntimeStatus,
+                onRequestEssentialRuntimePermissions = { requestEssentialRuntimePermissions() },
+                onPermissionAction = { handlePermissionAction(it) },
+                onVerifyAllPermissions = { vm.refreshPermissionsAndTelemetry() },
+                onUpdateSettings = { vm.updateSettings(it) },
+                onPreviewVoice = { vm.previewSelectedVoice() },
+                onStopVoicePreview = { vm.stopVoicePreview() },
+                onEnableBackgroundHumera = { vm.enableBackgroundHumera() },
+                onFinishBasicChat = {
+                    vm.markOnboardingCompleted()
+                    showSetupWizardManually = false
+                }
+            )
+            return@Box
+        }
+
         Scaffold(
             containerColor = ObsidianVoid,
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
@@ -457,6 +551,21 @@ private fun HumeraRootApp(
                         geminiTelemetry = geminiTelemetry,
                         isTestingModel = isTestingModel,
                         modelTestBanner = modelTestBanner,
+                        permissionSummary = permissionSummary,
+                        voiceRuntimeStatus = voiceRuntimeStatus,
+                        availableVoices = availableVoices,
+                        installedTtsEngines = installedTtsEngines,
+                        isRefreshingCloudVoices = isRefreshingCloudVoices,
+                        voiceStudioBanner = voiceStudioBanner,
+                        isServicePaused = isServicePaused,
+                        isBubbleVisible = isBubbleVisible,
+                        isMicrophoneActiveInBackground = isMicrophoneActiveInBackground,
+                        foregroundServiceTypeLabel = foregroundServiceTypeLabel,
+                        lastWakeEventAtMs = lastWakeEventAtMs,
+                        lastWakeConfidence = lastWakeConfidence,
+                        lastBackgroundError = lastBackgroundError,
+                        wakeNoiseFloorRms = wakeNoiseFloorRms,
+                        isTestingWakeWord = isTestingWakeWord,
                         onUpdateSettings = { vm.updateSettings(it) },
                         onToggleFloatingBubble = { vm.setFloatingBubbleEnabled(it) },
                         onToggleVoiceActivation = { enabled ->
@@ -473,6 +582,13 @@ private fun HumeraRootApp(
                                 vm.enrollOfflineWakeWordSample()
                             }
                         },
+                        onTestWakeWordSample = {
+                            if (!vm.permissionTracker.hasMicrophonePermission()) {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                vm.testOfflineWakeWordSample()
+                            }
+                        },
                         onClearWakeTemplates = { vm.clearOfflineWakeTemplates() },
                         onAddApiKey = { provider, label, rawKey, customUrl ->
                             vm.addApiKey(provider, label, rawKey, customUrl)
@@ -484,27 +600,17 @@ private fun HumeraRootApp(
                         onRefreshGeminiModels = { vm.refreshGeminiModels(forceRefresh = true) },
                         onTestGeminiModel = { vm.testSelectedGeminiModel(it) },
                         onResetGeminiModelHealth = { vm.resetGeminiModelHealth() },
-                        onPermissionAction = { permId ->
-                            when (permId) {
-                                "microphone" -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                "camera" -> cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                                "notifications" -> {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !vm.permissionTracker.hasNotificationPermission()) {
-                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    } else {
-                                        vm.deviceControl.openNotificationListenerSettings()
-                                    }
-                                }
-                                "accessibility" -> vm.deviceControl.openAccessibilitySettings()
-                                "overlay" -> vm.deviceControl.openOverlayPermissionSettings()
-                                "screen_capture" -> {
-                                    if (isScreenProjectionActive) vm.stopScreenCaptureService()
-                                    else requestScreenProjectionOrAnalyze()
-                                }
-                                "battery" -> vm.deviceControl.openBatteryOptimizationSettings()
-                                "assistant_role" -> vm.deviceControl.openDefaultAssistantSettings()
-                            }
-                        },
+                        onRefreshCloudTtsVoices = { url, tok -> vm.refreshCloudTtsVoices(url, tok) },
+                        onPreviewVoice = { voice, lang -> vm.previewSelectedVoice(voice, lang) },
+                        onStopVoicePreview = { vm.stopVoicePreview() },
+                        onOpenInstallTtsVoicePack = { vm.openInstallTtsVoicePack() },
+                        onEnableBackgroundHumera = { vm.enableBackgroundHumera() },
+                        onPauseBackgroundAssistant = { vm.pauseBackgroundAssistant() },
+                        onResumeBackgroundAssistant = { vm.resumeBackgroundAssistant() },
+                        onStopBackgroundAssistant = { vm.stopBackgroundAssistant() },
+                        onVerifyAllPermissions = { vm.refreshPermissionsAndTelemetry() },
+                        onLaunchSetupWizard = { showSetupWizardManually = true },
+                        onPermissionAction = { handlePermissionAction(it) },
                         onAddMemory = { cat, key, value -> vm.addOrUpdateMemory(cat, key, value) },
                         onDeleteMemory = { vm.deleteMemory(it) },
                         onClearConversations = { vm.clearAllConversations() },

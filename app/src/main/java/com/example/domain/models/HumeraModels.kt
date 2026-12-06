@@ -17,7 +17,17 @@ enum class PermissionStatus {
     GRANTED,
     NOT_GRANTED,
     NEEDS_SETUP,
-    RESTRICTED
+    RESTRICTED,
+    TEMPORARILY_UNAVAILABLE,
+    REVOKED,
+    REQUIRES_USER_ACTION
+}
+
+enum class PermissionCategory(val label: String) {
+    ESSENTIAL_VOICE("Essential"),
+    BACKGROUND_ORB("Background & Orb"),
+    AUTOMATION("Automation"),
+    OPTIONAL("Optional")
 }
 
 data class PermissionStatusItem(
@@ -25,7 +35,21 @@ data class PermissionStatusItem(
     val title: String,
     val description: String,
     val status: PermissionStatus,
-    val actionLabel: String
+    val actionLabel: String,
+    val category: PermissionCategory = PermissionCategory.OPTIONAL,
+    val whyNeeded: String = "",
+    val recoveryHint: String = "",
+    val isEssential: Boolean = false,
+    val lastVerifiedAtMs: Long = System.currentTimeMillis()
+)
+
+data class PermissionSummary(
+    val overallPercent: Int = 0,
+    val requiredGranted: Int = 0,
+    val requiredTotal: Int = 0,
+    val optionalGranted: Int = 0,
+    val optionalTotal: Int = 0,
+    val backgroundReady: Boolean = false
 )
 
 enum class ActionRisk {
@@ -146,13 +170,24 @@ data class HumeraSettings(
     val modelCacheTtlMinutes: Int = 30,
     val rateLimitCooldownSeconds: Int = 30,
 
+    // Voice Studio & Neural / Local TTS Settings
+    val ttsProvider: String = "AUTO_NEURAL_WITH_FALLBACK", // AUTO_NEURAL_WITH_FALLBACK, CLOUD_CHIRP3_HD, ANDROID_SYSTEM_TTS
+    val selectedVoiceId: String = "",
+    val selectedVoiceGender: String = "FEMALE", // FEMALE, MALE
+    val selectedVoiceLanguage: String = "en-IN", // en-IN, en-US, hi-IN, bn-IN
+    val voiceAutoLanguageDetect: Boolean = true,
+    val voiceStyle: String = "Conversational", // Conversational, Warm & Calm, Crisp Jarvis
+    val cloudTtsProxyUrl: String = "",
+    val cloudTtsAuthToken: String = "",
+
     // Voice & Offline Wake-Word Settings
     val wakePhrase: String = "Hey Humera",
     val wakeSensitivity: Float = 0.7f,
     val assistantLanguage: String = "Auto", // Auto, English, Hindi, Bengali
-    val speakingSpeed: Float = 1.05f,
-    val speakingVolume: Float = 0.9f,
+    val speakingSpeed: Float = 1.0f,
+    val speakingVolume: Float = 0.92f,
     val voiceActivationEnabled: Boolean = false,
+    val backgroundAssistantEnabled: Boolean = false,
     val continuousConversationEnabled: Boolean = false,
     val noiseSuppressionEnabled: Boolean = true,
     val interruptModeEnabled: Boolean = true,
@@ -174,12 +209,13 @@ data class HumeraSettings(
     val retryCount: Int = 1,
     val confirmSensitiveActions: Boolean = true,
 
-    // Privacy & Retention Settings
+    // Privacy, Retention & First-Launch Onboarding
     val localOnlyMode: Boolean = false,
     val screenSharingEnabled: Boolean = false,
     val microphoneAllowed: Boolean = true,
     val cameraAllowed: Boolean = true,
     val personalizationEnabled: Boolean = true,
     val preferredUserName: String = "",
-    val dataRetentionDays: Int = 30 // 7, 30, 90, 0 (Forever)
+    val dataRetentionDays: Int = 30, // 7, 30, 90, 0 (Forever)
+    val onboardingCompleted: Boolean = false
 )

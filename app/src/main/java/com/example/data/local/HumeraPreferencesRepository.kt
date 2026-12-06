@@ -36,12 +36,23 @@ class HumeraPreferencesRepository(private val context: Context) {
         val MODEL_CACHE_TTL_MINUTES = intPreferencesKey("model_cache_ttl_minutes")
         val RATE_LIMIT_COOLDOWN_SECONDS = intPreferencesKey("rate_limit_cooldown_seconds")
 
+        // Voice Studio keys
+        val TTS_PROVIDER = stringPreferencesKey("tts_provider")
+        val SELECTED_VOICE_ID = stringPreferencesKey("selected_voice_id")
+        val SELECTED_VOICE_GENDER = stringPreferencesKey("selected_voice_gender")
+        val SELECTED_VOICE_LANGUAGE = stringPreferencesKey("selected_voice_language")
+        val VOICE_AUTO_LANGUAGE_DETECT = booleanPreferencesKey("voice_auto_language_detect")
+        val VOICE_STYLE = stringPreferencesKey("voice_style")
+        val CLOUD_TTS_PROXY_URL = stringPreferencesKey("cloud_tts_proxy_url")
+        val CLOUD_TTS_AUTH_TOKEN = stringPreferencesKey("cloud_tts_auth_token")
+
         val WAKE_PHRASE = stringPreferencesKey("wake_phrase")
         val WAKE_SENSITIVITY = floatPreferencesKey("wake_sensitivity")
         val ASSISTANT_LANGUAGE = stringPreferencesKey("assistant_language")
         val SPEAKING_SPEED = floatPreferencesKey("speaking_speed")
         val SPEAKING_VOLUME = floatPreferencesKey("speaking_volume")
         val VOICE_ACTIVATION = booleanPreferencesKey("voice_activation")
+        val BACKGROUND_ASSISTANT_ENABLED = booleanPreferencesKey("background_assistant_enabled")
         val CONTINUOUS_CONVERSATION = booleanPreferencesKey("continuous_conversation")
         val NOISE_SUPPRESSION = booleanPreferencesKey("noise_suppression")
         val INTERRUPT_MODE = booleanPreferencesKey("interrupt_mode")
@@ -68,6 +79,7 @@ class HumeraPreferencesRepository(private val context: Context) {
         val PERSONALIZATION = booleanPreferencesKey("personalization")
         val PREFERRED_USER_NAME = stringPreferencesKey("preferred_user_name")
         val DATA_RETENTION_DAYS = intPreferencesKey("data_retention_days")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
 
         val FAVORITE_PACKAGES = stringSetPreferencesKey("favorite_packages")
         val APP_ALIASES = stringSetPreferencesKey("app_aliases")
@@ -94,12 +106,21 @@ class HumeraPreferencesRepository(private val context: Context) {
                 ?: "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen,gemini-2.5-flash,gemini-2.5-flash-lite",
             modelCacheTtlMinutes = (prefs[Keys.MODEL_CACHE_TTL_MINUTES] ?: 30).coerceIn(5, 180),
             rateLimitCooldownSeconds = (prefs[Keys.RATE_LIMIT_COOLDOWN_SECONDS] ?: 30).coerceIn(10, 180),
+            ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "AUTO_NEURAL_WITH_FALLBACK",
+            selectedVoiceId = prefs[Keys.SELECTED_VOICE_ID] ?: "",
+            selectedVoiceGender = prefs[Keys.SELECTED_VOICE_GENDER] ?: "FEMALE",
+            selectedVoiceLanguage = prefs[Keys.SELECTED_VOICE_LANGUAGE] ?: "en-IN",
+            voiceAutoLanguageDetect = prefs[Keys.VOICE_AUTO_LANGUAGE_DETECT] ?: true,
+            voiceStyle = prefs[Keys.VOICE_STYLE] ?: "Conversational",
+            cloudTtsProxyUrl = prefs[Keys.CLOUD_TTS_PROXY_URL] ?: "",
+            cloudTtsAuthToken = prefs[Keys.CLOUD_TTS_AUTH_TOKEN] ?: "",
             wakePhrase = prefs[Keys.WAKE_PHRASE] ?: "Hey Humera",
             wakeSensitivity = prefs[Keys.WAKE_SENSITIVITY] ?: 0.7f,
             assistantLanguage = prefs[Keys.ASSISTANT_LANGUAGE] ?: "Auto",
-            speakingSpeed = prefs[Keys.SPEAKING_SPEED] ?: 1.05f,
-            speakingVolume = prefs[Keys.SPEAKING_VOLUME] ?: 0.9f,
+            speakingSpeed = prefs[Keys.SPEAKING_SPEED] ?: 1.0f,
+            speakingVolume = prefs[Keys.SPEAKING_VOLUME] ?: 0.92f,
             voiceActivationEnabled = prefs[Keys.VOICE_ACTIVATION] ?: false,
+            backgroundAssistantEnabled = prefs[Keys.BACKGROUND_ASSISTANT_ENABLED] ?: false,
             continuousConversationEnabled = prefs[Keys.CONTINUOUS_CONVERSATION] ?: false,
             noiseSuppressionEnabled = prefs[Keys.NOISE_SUPPRESSION] ?: true,
             interruptModeEnabled = prefs[Keys.INTERRUPT_MODE] ?: true,
@@ -122,7 +143,8 @@ class HumeraPreferencesRepository(private val context: Context) {
             cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
             personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
             preferredUserName = prefs[Keys.PREFERRED_USER_NAME] ?: "",
-            dataRetentionDays = prefs[Keys.DATA_RETENTION_DAYS] ?: 30
+            dataRetentionDays = prefs[Keys.DATA_RETENTION_DAYS] ?: 30,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false
         )
     }
 
@@ -159,12 +181,21 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.PREFERRED_MODEL_PRIORITY] = updated.preferredModelPriority
             prefs[Keys.MODEL_CACHE_TTL_MINUTES] = updated.modelCacheTtlMinutes.coerceIn(5, 180)
             prefs[Keys.RATE_LIMIT_COOLDOWN_SECONDS] = updated.rateLimitCooldownSeconds.coerceIn(10, 180)
+            prefs[Keys.TTS_PROVIDER] = updated.ttsProvider
+            prefs[Keys.SELECTED_VOICE_ID] = updated.selectedVoiceId
+            prefs[Keys.SELECTED_VOICE_GENDER] = updated.selectedVoiceGender
+            prefs[Keys.SELECTED_VOICE_LANGUAGE] = updated.selectedVoiceLanguage
+            prefs[Keys.VOICE_AUTO_LANGUAGE_DETECT] = updated.voiceAutoLanguageDetect
+            prefs[Keys.VOICE_STYLE] = updated.voiceStyle
+            prefs[Keys.CLOUD_TTS_PROXY_URL] = updated.cloudTtsProxyUrl
+            prefs[Keys.CLOUD_TTS_AUTH_TOKEN] = updated.cloudTtsAuthToken
             prefs[Keys.WAKE_PHRASE] = updated.wakePhrase
             prefs[Keys.WAKE_SENSITIVITY] = updated.wakeSensitivity
             prefs[Keys.ASSISTANT_LANGUAGE] = updated.assistantLanguage
             prefs[Keys.SPEAKING_SPEED] = updated.speakingSpeed
             prefs[Keys.SPEAKING_VOLUME] = updated.speakingVolume
             prefs[Keys.VOICE_ACTIVATION] = updated.voiceActivationEnabled
+            prefs[Keys.BACKGROUND_ASSISTANT_ENABLED] = updated.backgroundAssistantEnabled
             prefs[Keys.CONTINUOUS_CONVERSATION] = updated.continuousConversationEnabled
             prefs[Keys.NOISE_SUPPRESSION] = updated.noiseSuppressionEnabled
             prefs[Keys.INTERRUPT_MODE] = updated.interruptModeEnabled
@@ -188,6 +219,7 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.PERSONALIZATION] = updated.personalizationEnabled
             prefs[Keys.PREFERRED_USER_NAME] = updated.preferredUserName
             prefs[Keys.DATA_RETENTION_DAYS] = updated.dataRetentionDays
+            prefs[Keys.ONBOARDING_COMPLETED] = updated.onboardingCompleted
         }
     }
 

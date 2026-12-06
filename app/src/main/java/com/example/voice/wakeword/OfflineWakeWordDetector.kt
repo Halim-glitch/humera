@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -53,14 +55,33 @@ data class AcousticWakeTemplate(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+data class WakePhraseTestResult(
+    val matched: Boolean,
+    val similarityScore: Float,
+    val threshold: Float,
+    val message: String
+)
+
+data class EnrollmentQualityReport(
+    val acceptable: Boolean,
+    val peakRms: Float,
+    val clippingRatio: Float,
+    val message: String
+)
+
 /**
  * Pure Kotlin DSP acoustic feature extractor & Dynamic Time Warping (DTW) comparator
  * for genuine 100% offline wake-word spotting on 16kHz 16-bit mono PCM audio.
+ *
+ * Honest capability note: DSP template matching works reliably for the enrolled speaker in
+ * quiet-to-moderate environments, but has lower far-field accuracy than dedicated neural KWS
+ * (TFLite/ONNX) models trained on thousands of speakers.
  */
 object AcousticWakeDsp {
     const val SAMPLE_RATE_HZ = 16_000
     const val FRAME_SIZE = 400 // 25ms
     const val FRAME_HOP = 160 // 10ms
+    const val DEFAULT_COOLDOWN_MS = 1_800L
     val BAND_FREQUENCIES_HZ = floatArrayOf(250f, 450f, 700f, 1050f, 1500f, 2100f, 3000f, 4200f)
 
     /** Computes normalized RMS energy [0f..1f] of a PCM frame. */
@@ -74,6 +95,62 @@ object AcousticWakeDsp {
             sumSq += s * s
         }
         return sqrt(sumSq / count).toFloat().coerceIn(0f, 1f)
+    }
+
+    /** Evaluates audio quality (energy + clipping) before saving an enrolled wake-word sample. */
+    fun evaluateSampleQuality(trimmedPcm: ShortArray): EnrollmentQualityReport {
+        if (trimmedPcm.size < SAMPLE_RATE_HZ / 4) {
+            return EnrollmentQualityReport(
+                acceptable = false,
+                peakRms = 0f,
+                clippingRatio = 0f,
+                message = "No clear voice detected. Move closer and speak clearly."
+            )
+        }
+        var peakRms = 0f
+        var idx = 0
+        while (idx + FRAME_SIZE <= trimmedPcm.size) {
+            val rms = computeRms(trimmedPcm, idx, FRAME_SIZE)
+            if (rms > peakRms) peakRms = rms
+            idx += FRAME_HOP
+        }
+        var clipped = 0
+        for (s in trimmedPcm) {
+            if (abs(s.toInt()) >= 32500) clipped++
+        }
+        val clipRatio = clipped.toFloat() / trimmedPcm.size.coerceAtLeast(1).toFloat()
+
+        return when {
+            peakRms < 0.03f -> EnrollmentQualityReport(
+                acceptable = false,
+                peakRms = peakRms,
+                clippingRatio = clipRatio,
+                message = "Voice sample too quiet. Speak normally near the microphone."
+            )
+            clipRatio > 0.12f -> EnrollmentQualityReport(
+                acceptable = false,
+                peakRms = peakRms,
+                clippingRatio = clipRatio,
+                message = "Microphone audio clipped/distorted. Hold the phone slightly farther away."
+            )
+            else -> EnrollmentQualityReport(
+                acceptable = true,
+                peakRms = peakRms,
+                clippingRatio = clipRatio,
+                message = "Clear acoustic sample captured."
+            )
+        }
+    }
+
+    /** Debounce + threshold guard preventing duplicate rapid wake triggers. */
+    fun shouldAcceptTrigger(
+        bestScore: Float,
+        threshold: Float,
+        lastTriggerMs: Long,
+        nowMs: Long,
+        cooldownMs: Long = DEFAULT_COOLDOWN_MS
+    ): Boolean {
+        return bestScore >= threshold && (nowMs - lastTriggerMs) >= cooldownMs
     }
 
     /** Extracts 8-band Goertzel log-magnitude spectral fingerprint vector (L2-normalized). */
@@ -91,7 +168,6 @@ object AcousticWakeDsp {
             var q2 = 0.0
             for (i in 0 until n) {
                 val sample = pcm[offset + i] / 32768.0
-                // Hann window reduces spectral leakage
                 val window = 0.5 * (1.0 - cos(2.0 * PI * i / (n - 1).coerceAtLeast(1)))
                 q0 = coeff * q1 - q2 + sample * window
                 q2 = q1
@@ -128,13 +204,12 @@ object AcousticWakeDsp {
         if (seqA.isEmpty() || seqB.isEmpty()) return 0f
         val n = seqA.size
         val m = seqB.size
-        // Reject utterances with drastically mismatched lengths (> 2.5x ratio)
         val ratio = maxOf(n, m).toFloat() / min(n, m).toFloat()
         if (ratio > 2.5f) return 0f
 
         val dp = Array(n + 1) { FloatArray(m + 1) { Float.POSITIVE_INFINITY } }
         dp[0][0] = 0f
-        val band = maxOf(kotlin.math.abs(n - m), maxOf(n, m) / 3) + 4
+        val band = maxOf(abs(n - m), maxOf(n, m) / 3) + 4
 
         for (i in 1..n) {
             val jStart = maxOf(1, i - band)
@@ -218,7 +293,7 @@ class LocalWakeTemplateStore(private val storageFile: File) {
 }
 
 /**
- * Genuine 100% offline local keyword-spotting engine using Android AudioRecord + VAD + Goertzel-DTW.
+ * Genuine 100% offline local keyword-spotting engine using Android AudioRecord + adaptive VAD + Goertzel-DTW.
  * Runs exclusively inside an active foreground microphone service with user-visible privacy indicator.
  */
 class OfflineWakeWordDetector(
@@ -245,23 +320,113 @@ class OfflineWakeWordDetector(
     private val _currentEnergyLevel = MutableStateFlow(0f)
     override val currentEnergyLevel: StateFlow<Float> = _currentEnergyLevel.asStateFlow()
 
+    private val _noiseFloorRms = MutableStateFlow(0.015f)
+    val noiseFloorRms: StateFlow<Float> = _noiseFloorRms.asStateFlow()
+
+    private val _lastDetectedConfidence = MutableStateFlow(0f)
+    val lastDetectedConfidence: StateFlow<Float> = _lastDetectedConfidence.asStateFlow()
+
+    private val _diagnosticStatus = MutableStateFlow("Standby (idle)")
+    val diagnosticStatus: StateFlow<String> = _diagnosticStatus.asStateFlow()
+
     fun getTemplatesForPhrase(phrase: String): List<AcousticWakeTemplate> {
         return templateStore.loadTemplates().filter { it.phrase.equals(phrase.trim(), ignoreCase = true) }
+    }
+
+    fun getTemplateCountForPhrase(phrase: String): Int {
+        return getTemplatesForPhrase(phrase).size
     }
 
     fun clearEnrolledTemplates() {
         templateStore.clearAll()
         _enrolledTemplateCount.value = 0
+        _diagnosticStatus.value = "All local wake templates cleared."
     }
 
     /**
-     * Records a 1.6-second local voice sample of [phrase] via AudioRecord and stores its acoustic
-     * fingerprint locally for 100% offline keyword spotting.
+     * Records a 1.6-second local voice sample of [phrase] via AudioRecord, runs acoustic quality
+     * validation (energy & clipping check), and stores its fingerprint locally for offline spotting.
      */
     @SuppressLint("MissingPermission")
     suspend fun enrollWakeSample(phrase: String): Pair<Boolean, String> {
+        val captured = recordShortSample() ?: return false to
+            "Unable to access microphone. Verify Microphone permission is granted."
+
+        val trimmed = trimSilence(captured)
+        val quality = AcousticWakeDsp.evaluateSampleQuality(trimmed)
+        if (!quality.acceptable) {
+            return false to quality.message
+        }
+        val features = AcousticWakeDsp.extractFeatureSequence(trimmed)
+        if (features.size < 8) {
+            return false to "Sample too short. Please speak \"$phrase\" clearly."
+        }
+
+        val updated = templateStore.loadTemplates().toMutableList()
+        updated.add(AcousticWakeTemplate(phrase = phrase.trim(), frames = features))
+        val bounded = updated.groupBy { it.phrase.lowercase() }.values.flatMap { it.takeLast(5) }
+        templateStore.saveTemplates(bounded)
+        _enrolledTemplateCount.value = bounded.size
+        val phraseCount = bounded.count { it.phrase.equals(phrase.trim(), ignoreCase = true) }
+        _diagnosticStatus.value = "Enrolled $phraseCount sample(s) for \"$phrase\"."
+        return true to "Enrolled sample #$phraseCount for \"$phrase\" (recommended: 2–3 samples for best accuracy)."
+    }
+
+    /**
+     * Records a single 1.6s test utterance and compares it against enrolled templates for [phrase],
+     * returning the real DTW similarity score and match verdict for Wake-Word Calibration UI.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun testWakePhraseOnce(phrase: String, sensitivity: Float): WakePhraseTestResult {
+        val threshold = AcousticWakeDsp.thresholdForSensitivity(sensitivity)
+        val templates = getTemplatesForPhrase(phrase)
+        if (templates.isEmpty()) {
+            return WakePhraseTestResult(
+                matched = false,
+                similarityScore = 0f,
+                threshold = threshold,
+                message = "Enroll at least 1 voice sample for \"$phrase\" before testing."
+            )
+        }
+        val captured = recordShortSample() ?: return WakePhraseTestResult(
+            matched = false,
+            similarityScore = 0f,
+            threshold = threshold,
+            message = "Microphone unavailable or permission denied."
+        )
+        val trimmed = trimSilence(captured)
+        if (trimmed.size < AcousticWakeDsp.SAMPLE_RATE_HZ / 4) {
+            return WakePhraseTestResult(
+                matched = false,
+                similarityScore = 0f,
+                threshold = threshold,
+                message = "No speech detected. Speak \"$phrase\" clearly and try again."
+            )
+        }
+        val candidate = AcousticWakeDsp.extractFeatureSequence(trimmed)
+        val bestScore = templates.maxOfOrNull { tpl ->
+            AcousticWakeDsp.computeDtwSimilarity(candidate, tpl.frames)
+        } ?: 0f
+        val matched = bestScore >= threshold
+        _lastDetectedConfidence.value = bestScore
+        val pct = (bestScore * 100).toInt()
+        val thrPct = (threshold * 100).toInt()
+        return WakePhraseTestResult(
+            matched = matched,
+            similarityScore = bestScore,
+            threshold = threshold,
+            message = if (matched) {
+                "Wake phrase matched! Confidence $pct% (threshold $thrPct%)."
+            } else {
+                "Not matched yet (score $pct% vs threshold $thrPct%). Try enrolling 1–2 more samples or raising sensitivity."
+            }
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun recordShortSample(): ShortArray? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            return false to "Microphone permission is required to enroll an offline wake phrase."
+            return null
         }
         val minBuf = AudioRecord.getMinBufferSize(
             AcousticWakeDsp.SAMPLE_RATE_HZ,
@@ -277,15 +442,13 @@ class OfflineWakeWordDetector(
                 AudioFormat.ENCODING_PCM_16BIT,
                 minBuf * 2
             )
-        } catch (e: Exception) {
-            return false to "Unable to open microphone for enrollment: ${e.localizedMessage}"
+        } catch (_: Exception) {
+            return null
         }
-
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
-            return false to "AudioRecord failed to initialize on this device."
+            return null
         }
-
         return try {
             val totalSamples = (AcousticWakeDsp.SAMPLE_RATE_HZ * 1.6f).toInt()
             val captured = ShortArray(totalSamples)
@@ -297,25 +460,9 @@ class OfflineWakeWordDetector(
                 readSoFar += n
             }
             record.stop()
-
-            val trimmed = trimSilence(captured.copyOf(readSoFar))
-            if (trimmed.size < AcousticWakeDsp.SAMPLE_RATE_HZ / 4) {
-                return false to "No clear voice detected. Speak \"$phrase\" clearly during recording."
-            }
-            val features = AcousticWakeDsp.extractFeatureSequence(trimmed)
-            if (features.size < 8) {
-                return false to "Sample too short. Please speak \"$phrase\" again."
-            }
-
-            val updated = templateStore.loadTemplates().toMutableList()
-            updated.add(AcousticWakeTemplate(phrase = phrase.trim(), frames = features))
-            // Keep up to 5 latest samples per phrase to bound CPU & storage
-            val bounded = updated.groupBy { it.phrase.lowercase() }.values.flatMap { it.takeLast(5) }
-            templateStore.saveTemplates(bounded)
-            _enrolledTemplateCount.value = bounded.size
-            true to "Enrolled offline voice sample for \"$phrase\" (${bounded.count { it.phrase.equals(phrase, ignoreCase = true) }} sample(s))."
-        } catch (e: Exception) {
-            false to "Enrollment failed: ${e.localizedMessage}"
+            captured.copyOf(readSoFar)
+        } catch (_: Exception) {
+            null
         } finally {
             try {
                 record.release()
@@ -333,19 +480,24 @@ class OfflineWakeWordDetector(
     ) {
         stop()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            onError("Microphone permission required for offline wake-word detection.")
+            val msg = "Microphone permission required for offline wake-word detection."
+            _diagnosticStatus.value = msg
+            onError(msg)
             return
         }
         val templates = getTemplatesForPhrase(phrase)
         _enrolledTemplateCount.value = templateStore.loadTemplates().size
         if (templates.isEmpty()) {
-            onError("Enroll at least 1 voice sample for \"$phrase\" in Settings -> Voice & Wake Word to enable 100% offline detection.")
+            val msg = "Enroll 1+ voice sample for \"$phrase\" in Wake-Word Calibration to activate offline detection."
+            _diagnosticStatus.value = msg
+            onError(msg)
             return
         }
 
         pausedFlag.set(false)
         _isPaused.value = false
         _isRunning.value = true
+        _diagnosticStatus.value = "Listening locally for \"$phrase\" (${templates.size} sample(s))"
 
         captureJob = scope.launch {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -364,14 +516,18 @@ class OfflineWakeWordDetector(
                 )
             } catch (e: Exception) {
                 _isRunning.value = false
-                onError("Unable to start offline microphone listener: ${e.localizedMessage}")
+                val msg = "Unable to start offline microphone listener: ${e.localizedMessage}"
+                _diagnosticStatus.value = msg
+                onError(msg)
                 return@launch
             }
 
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 record.release()
                 _isRunning.value = false
-                onError("Offline audio capture failed to initialize.")
+                val msg = "Offline audio capture failed to initialize on this device."
+                _diagnosticStatus.value = msg
+                onError(msg)
                 return@launch
             }
 
@@ -380,13 +536,40 @@ class OfflineWakeWordDetector(
             var noiseFloor = 0.015f
             var inSpeech = false
             var silenceFrames = 0
+            var consecutiveReadErrors = 0
+            var permissionCheckCounter = 0
             val threshold = AcousticWakeDsp.thresholdForSensitivity(sensitivity)
 
             try {
                 record.startRecording()
                 while (isActive) {
+                    // Periodically check if Microphone permission was revoked while running
+                    if (++permissionCheckCounter >= 120) {
+                        permissionCheckCounter = 0
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                            != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            val msg = "Microphone permission was revoked by system."
+                            _diagnosticStatus.value = msg
+                            onError(msg)
+                            break
+                        }
+                    }
+
                     val read = record.read(chunk, 0, chunk.size)
-                    if (read <= 0) continue
+                    if (read <= 0) {
+                        consecutiveReadErrors++
+                        if (consecutiveReadErrors >= 20) {
+                            val msg = "Microphone audio stream became unavailable (code=$read)."
+                            _diagnosticStatus.value = msg
+                            onError(msg)
+                            break
+                        }
+                        delay(50L)
+                        continue
+                    }
+                    consecutiveReadErrors = 0
+
                     if (pausedFlag.get()) {
                         _currentEnergyLevel.value = 0f
                         speechBuffer.clear()
@@ -396,7 +579,7 @@ class OfflineWakeWordDetector(
 
                     val rms = AcousticWakeDsp.computeRms(chunk, 0, read)
                     _currentEnergyLevel.value = (rms * 5f).coerceIn(0f, 1f)
-                    val vadTrigger = (noiseFloor * 2.6f).coerceIn(0.025f, 0.14f)
+                    val vadTrigger = (noiseFloor * 2.5f).coerceIn(0.024f, 0.14f)
 
                     if (rms > vadTrigger) {
                         inSpeech = true
@@ -405,14 +588,14 @@ class OfflineWakeWordDetector(
                             for (i in 0 until read) speechBuffer.add(chunk[i])
                         }
                     } else {
-                        // Slowly adapt background noise floor during silence
-                        noiseFloor = noiseFloor * 0.96f + rms * 0.04f
+                        // Slowly adapt background ambient noise floor during silence
+                        noiseFloor = (noiseFloor * 0.96f + rms * 0.04f).coerceIn(0.005f, 0.08f)
+                        _noiseFloorRms.value = noiseFloor
                         if (inSpeech) {
                             silenceFrames++
                             if (speechBuffer.size < AcousticWakeDsp.SAMPLE_RATE_HZ * 2) {
                                 for (i in 0 until read) speechBuffer.add(chunk[i])
                             }
-                            // End of voiced utterance (~250ms silence or max 1.8s buffer)
                             if (silenceFrames >= 10 || speechBuffer.size >= (AcousticWakeDsp.SAMPLE_RATE_HZ * 1.8f).toInt()) {
                                 val utterance = ShortArray(speechBuffer.size) { speechBuffer[it] }
                                 speechBuffer.clear()
@@ -426,8 +609,10 @@ class OfflineWakeWordDetector(
                                     } ?: 0f
 
                                     val now = System.currentTimeMillis()
-                                    if (bestScore >= threshold && (now - lastTriggerMs.get()) >= 1500L) {
+                                    if (AcousticWakeDsp.shouldAcceptTrigger(bestScore, threshold, lastTriggerMs.get(), now)) {
                                         lastTriggerMs.set(now)
+                                        _lastDetectedConfidence.value = bestScore
+                                        _diagnosticStatus.value = "Detected \"$phrase\" (${(bestScore * 100).toInt()}%)"
                                         onDetected(bestScore)
                                     }
                                 }
@@ -438,7 +623,9 @@ class OfflineWakeWordDetector(
             } catch (e: Exception) {
                 if (isActive) {
                     Log.w(TAG, "Offline wake-word loop ended", e)
-                    onError("Offline wake-word interrupted: ${e.localizedMessage}")
+                    val msg = "Offline wake-word interrupted: ${e.localizedMessage}"
+                    _diagnosticStatus.value = msg
+                    onError(msg)
                 }
             } finally {
                 _currentEnergyLevel.value = 0f
@@ -458,11 +645,13 @@ class OfflineWakeWordDetector(
     override fun pause() {
         pausedFlag.set(true)
         _isPaused.value = true
+        _diagnosticStatus.value = "Paused"
     }
 
     override fun resume() {
         pausedFlag.set(false)
         _isPaused.value = false
+        _diagnosticStatus.value = "Active"
     }
 
     override fun stop() {

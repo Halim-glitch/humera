@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,12 +25,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,10 +63,10 @@ import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.PermissionStatus
 import com.example.domain.models.PermissionStatusItem
+import com.example.domain.models.PermissionSummary
 import com.example.ui.components.HumeraGlassCard
 import com.example.ui.components.HumeraHolographicCore
 import com.example.ui.theme.AlertCrimson
-import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.DeepGlassSurface
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.GlassBorderSubtle
@@ -77,8 +77,23 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PlasmaViolet
 import com.example.ui.theme.SolarGold
 import com.example.ui.theme.StarlightWhite
-import com.example.voice.audio.WakeWordEngine
+import com.example.voice.tts.InstalledTtsEngineInfo
+import com.example.voice.tts.VoiceProfile
+import com.example.voice.tts.VoiceRuntimeStatus
+import kotlinx.coroutines.launch
 
+/**
+ * Reorganized 9-Section Settings Hub:
+ * 1. AI Models & API Keys
+ * 2. Voice Studio
+ * 3. Background Assistant
+ * 4. Wake Word
+ * 5. Floating Humera Orb
+ * 6. Permissions Center
+ * 7. Automation
+ * 8. Privacy & Security
+ * 9. Diagnostics
+ */
 @Composable
 fun SettingsScreen(
     settings: HumeraSettings,
@@ -101,10 +116,26 @@ fun SettingsScreen(
     geminiTelemetry: GeminiRuntimeTelemetry = GeminiRuntimeTelemetry(),
     isTestingModel: Boolean = false,
     modelTestBanner: String? = null,
+    permissionSummary: PermissionSummary = PermissionSummary(),
+    voiceRuntimeStatus: VoiceRuntimeStatus = VoiceRuntimeStatus(),
+    availableVoices: List<VoiceProfile> = emptyList(),
+    installedTtsEngines: List<InstalledTtsEngineInfo> = emptyList(),
+    isRefreshingCloudVoices: Boolean = false,
+    voiceStudioBanner: String? = null,
+    isServicePaused: Boolean = false,
+    isBubbleVisible: Boolean = false,
+    isMicrophoneActiveInBackground: Boolean = false,
+    foregroundServiceTypeLabel: String = "Not running",
+    lastWakeEventAtMs: Long? = null,
+    lastWakeConfidence: Float = 0f,
+    lastBackgroundError: String? = null,
+    wakeNoiseFloorRms: Float = 0.015f,
+    isTestingWakeWord: Boolean = false,
     onUpdateSettings: ((HumeraSettings) -> HumeraSettings) -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
     onToggleVoiceActivation: (Boolean) -> Unit = {},
     onEnrollWakeWordSample: () -> Unit = {},
+    onTestWakeWordSample: () -> Unit = {},
     onClearWakeTemplates: () -> Unit = {},
     onAddApiKey: (AiProviderType, String, String, String) -> Unit = { _, _, _, _ -> },
     onDeleteApiKey: (Long) -> Unit = {},
@@ -114,6 +145,16 @@ fun SettingsScreen(
     onRefreshGeminiModels: () -> Unit = {},
     onTestGeminiModel: (String) -> Unit = {},
     onResetGeminiModelHealth: () -> Unit = {},
+    onRefreshCloudTtsVoices: (String, String) -> Unit = { _, _ -> },
+    onPreviewVoice: (VoiceProfile?, String) -> Unit = { _, _ -> },
+    onStopVoicePreview: () -> Unit = {},
+    onOpenInstallTtsVoicePack: () -> Unit = {},
+    onEnableBackgroundHumera: () -> Unit = {},
+    onPauseBackgroundAssistant: () -> Unit = {},
+    onResumeBackgroundAssistant: () -> Unit = {},
+    onStopBackgroundAssistant: () -> Unit = {},
+    onVerifyAllPermissions: () -> Unit = {},
+    onLaunchSetupWizard: () -> Unit = {},
     onPermissionAction: (String) -> Unit,
     onAddMemory: (String, String, String) -> Boolean,
     onDeleteMemory: (Long) -> Unit,
@@ -129,35 +170,72 @@ fun SettingsScreen(
     var preferredNameDraft by remember(settings.preferredUserName) { mutableStateOf(settings.preferredUserName) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
 
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+
     val responseLengths = listOf("Concise", "Balanced", "Detailed")
-    val wakePhrases = WakeWordEngine.SUPPORTED_WAKE_PHRASES
-    val languages = listOf("Auto", "English", "Hindi", "Bengali")
+    val isGeminiSelected = AiProviderType.fromId(settings.selectedProvider) == AiProviderType.GEMINI
     val nowMs = System.currentTimeMillis()
     val healthyKeyCount = apiKeys.count {
         it.provider.equals(settings.selectedProvider, ignoreCase = true) &&
             it.isEnabled && !it.isQuotaExhausted && it.cooldownUntilMs <= nowMs
     }
+    val hasNotifPermission = permissions.firstOrNull { it.id == "notifications" }?.status == PermissionStatus.GRANTED
+
+    // Exact item indices for quick jump pills
+    val sectionOffset = if (isGeminiSelected) 1 else 0
+    val quickJumpSections = listOf(
+        "AI Models" to 1,
+        "Voice Studio" to (3 + sectionOffset),
+        "Background" to (4 + sectionOffset),
+        "Wake Word" to (5 + sectionOffset),
+        "Floating Orb" to (6 + sectionOffset),
+        "Permissions" to (7 + sectionOffset),
+        "Automation" to (8 + sectionOffset),
+        "Privacy" to (10 + sectionOffset),
+        "Diagnostics" to (11 + sectionOffset)
+    )
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianVoid),
+            .background(ObsidianVoid)
+            .testTag("settings_lazy_column"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // HEADER + 9-SECTION QUICK JUMP PILLS
         item {
             Column {
                 Text("SYSTEM SETTINGS", style = MaterialTheme.typography.headlineMedium, color = StarlightWhite)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Configure AI Providers, Keystore API Vault, Offline Wake-Word, Floating Orb, Permissions & Privacy.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "AI Models • Voice Studio • Background Humera • Wake Word • Floating Orb • Permissions",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    quickJumpSections.forEach { (title, idx) ->
+                        SelectablePill(
+                            label = title,
+                            selected = false,
+                            onClick = {
+                                coroutineScope.launch { listState.animateScrollToItem(idx) }
+                            }
+                        )
+                    }
+                }
             }
         }
 
-        // DEDICATED AI PROVIDER & MULTI-API-KEY VAULT
+        // SECTION 1 — AI MODELS & API KEYS
         item {
             ApiKeyManagerSection(
                 settings = settings,
@@ -175,8 +253,7 @@ fun SettingsScreen(
             )
         }
 
-        // GEMINI MODEL MANAGEMENT & AUTOMATIC FAILOVER DASHBOARD
-        if (AiProviderType.fromId(settings.selectedProvider) == AiProviderType.GEMINI) {
+        if (isGeminiSelected) {
             item {
                 GeminiModelDashboardSection(
                     settings = settings,
@@ -192,7 +269,6 @@ fun SettingsScreen(
             }
         }
 
-        // AI RESPONSE TUNING
         item {
             HumeraGlassCard {
                 Text("AI RESPONSE PARAMETERS", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
@@ -240,151 +316,79 @@ fun SettingsScreen(
             }
         }
 
-        // VOICE, OFFLINE DSP WAKE-WORD & CONTINUOUS CONVERSATION
+        // SECTION 2 — VOICE STUDIO
         item {
-            HumeraGlassCard {
-                Text("VOICE & OFFLINE WAKE-WORD DSP", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
-                Spacer(Modifier.height(6.dp))
-                SettingToggleRow(
-                    title = "Foreground Offline Wake-Word Standby",
-                    subtitle = if (isWakeStandbyActive) {
-                        "100% local AudioRecord DSP listening for \"${settings.wakePhrase}\" ($wakeStatusMessage)"
-                    } else {
-                        "Runs locally on-device with a visible microphone notification. Stops when force-stopped by Android."
-                    },
-                    checked = settings.voiceActivationEnabled,
-                    onCheckedChange = onToggleVoiceActivation
-                )
-
-                Spacer(Modifier.height(8.dp))
-                Text("WAKE PHRASE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    wakePhrases.forEach { phrase ->
-                        SelectablePill(
-                            label = phrase,
-                            selected = settings.wakePhrase == phrase,
-                            onClick = { onUpdateSettings { it.copy(wakePhrase = phrase) } }
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = onEnrollWakeWordSample,
-                        enabled = !isEnrollingWakeWord,
-                        colors = ButtonDefaults.buttonColors(containerColor = HoloMint, contentColor = ObsidianVoid),
-                        modifier = Modifier.weight(1f).testTag("enroll_wake_word_button")
-                    ) {
-                        if (isEnrollingWakeWord) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ObsidianVoid)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Recording 1.6s...")
-                        } else {
-                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Enroll Voice Sample ($enrolledWakeTemplateCount)")
-                        }
-                    }
-                    if (enrolledWakeTemplateCount > 0) {
-                        OutlinedButton(
-                            onClick = onClearWakeTemplates,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson)
-                        ) {
-                            Text("Clear")
-                        }
-                    }
-                }
-                if (!wakeEnrollmentBanner.isNullOrBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = wakeEnrollmentBanner,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SolarGold
-                    )
-                }
-
-                Spacer(Modifier.height(10.dp))
-                Text("ASSISTANT LANGUAGE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    languages.forEach { lang ->
-                        SelectablePill(
-                            label = lang,
-                            selected = settings.assistantLanguage == lang,
-                            onClick = { onUpdateSettings { it.copy(assistantLanguage = lang) } }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                LabeledSlider(
-                    title = "Offline Wake Sensitivity",
-                    valueText = "${(settings.wakeSensitivity * 100).toInt()}%",
-                    value = settings.wakeSensitivity,
-                    range = 0.3f..1.0f,
-                    onChange = { v -> onUpdateSettings { it.copy(wakeSensitivity = v) } }
-                )
-                LabeledSlider(
-                    title = "Speaking Speed",
-                    valueText = String.format("%.2fx", settings.speakingSpeed),
-                    value = settings.speakingSpeed,
-                    range = 0.7f..1.6f,
-                    onChange = { v -> onUpdateSettings { it.copy(speakingSpeed = v) } }
-                )
-                LabeledSlider(
-                    title = "Speaking Volume",
-                    valueText = "${(settings.speakingVolume * 100).toInt()}%",
-                    value = settings.speakingVolume,
-                    range = 0.2f..1.0f,
-                    onChange = { v -> onUpdateSettings { it.copy(speakingVolume = v) } }
-                )
-                SettingToggleRow(
-                    title = "Continuous Hands-Free Conversation",
-                    subtitle = "Automatically resume listening right after Humera finishes speaking",
-                    checked = settings.continuousConversationEnabled,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(continuousConversationEnabled = c) } }
-                )
-                SettingToggleRow(
-                    title = "Instant Barge-In Interrupt",
-                    subtitle = "Stop TTS immediately when you tap the core or issue a new command",
-                    checked = settings.interruptModeEnabled,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(interruptModeEnabled = c) } }
-                )
-                SettingToggleRow(
-                    title = "Noise Filtering",
-                    subtitle = "Reduce ambient false triggers during active listening",
-                    checked = settings.noiseSuppressionEnabled,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(noiseSuppressionEnabled = c) } }
-                )
-            }
+            VoiceStudioSection(
+                settings = settings,
+                voiceStatus = voiceRuntimeStatus,
+                availableVoices = availableVoices,
+                installedEngines = installedTtsEngines,
+                isRefreshingCloudVoices = isRefreshingCloudVoices,
+                voiceStudioBanner = voiceStudioBanner,
+                onUpdateSettings = onUpdateSettings,
+                onRefreshCloudVoices = onRefreshCloudTtsVoices,
+                onPreviewVoice = onPreviewVoice,
+                onStopVoicePreview = onStopVoicePreview,
+                onOpenInstallTtsVoicePack = onOpenInstallTtsVoicePack
+            )
         }
 
-        // FLOATING ORB SETTINGS + INTERACTIVE STATE PREVIEW
+        // SECTION 3 — BACKGROUND ASSISTANT
         item {
-            HumeraGlassCard {
+            BackgroundAssistantSection(
+                isForegroundServiceRunning = isForegroundServiceRunning,
+                isServicePaused = isServicePaused,
+                isWakeStandbyActive = isWakeStandbyActive,
+                isMicrophoneActiveInBackground = isMicrophoneActiveInBackground,
+                isBubbleVisible = isBubbleVisible,
+                hasNotificationPermission = hasNotifPermission,
+                foregroundServiceTypeLabel = foregroundServiceTypeLabel,
+                lastWakeEventAtMs = lastWakeEventAtMs,
+                lastWakeConfidence = lastWakeConfidence,
+                lastBackgroundError = lastBackgroundError,
+                onEnableBackgroundHumera = onEnableBackgroundHumera,
+                onPauseBackground = onPauseBackgroundAssistant,
+                onResumeBackground = onResumeBackgroundAssistant,
+                onStopBackground = onStopBackgroundAssistant,
+                onDisableFloatingOrb = { onToggleFloatingBubble(false) }
+            )
+        }
+
+        // SECTION 4 — WAKE WORD & CALIBRATION
+        item {
+            WakeWordCalibrationSection(
+                settings = settings,
+                isWakeStandbyActive = isWakeStandbyActive,
+                wakeStatusMessage = wakeStatusMessage,
+                enrolledWakeTemplateCount = enrolledWakeTemplateCount,
+                wakeNoiseFloorRms = wakeNoiseFloorRms,
+                isEnrollingWakeWord = isEnrollingWakeWord,
+                isTestingWakeWord = isTestingWakeWord,
+                wakeEnrollmentBanner = wakeEnrollmentBanner,
+                onUpdateSettings = onUpdateSettings,
+                onToggleVoiceActivation = onToggleVoiceActivation,
+                onEnrollWakeWordSample = onEnrollWakeWordSample,
+                onTestWakeWordSample = onTestWakeWordSample,
+                onClearWakeTemplates = onClearWakeTemplates
+            )
+        }
+
+        // SECTION 5 — FLOATING HUMERA ORB
+        item {
+            HumeraGlassCard(modifier = Modifier.testTag("floating_orb_settings_section")) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("FLOATING HUMERA ORB", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+                        Text("FLOATING HUMERA ORB", style = MaterialTheme.typography.labelLarge, color = SolarGold)
                         Text(
-                            text = if (isForegroundServiceRunning) "Foreground overlay service active"
+                            text = if (isBubbleVisible) "Animated floating orb visible over other apps"
+                            else if (isForegroundServiceRunning) "Foreground service active • Orb hidden"
                             else "Requires Display Over Other Apps permission",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isForegroundServiceRunning) HoloMint else MutedSlate
+                            color = if (isBubbleVisible) HoloMint else MutedSlate
                         )
                     }
                     Switch(
@@ -407,7 +411,7 @@ fun SettingsScreen(
                 ) {
                     HumeraHolographicCore(
                         state = previewState,
-                        audioLevel = if (previewState == AssistantState.LISTENING) 0.72f else 0.2f,
+                        audioLevel = if (previewState == AssistantState.LISTENING || previewState == AssistantState.SPEAKING) 0.72f else 0.2f,
                         executionProgress = 0.65f,
                         animationSpeed = settings.animationSpeed,
                         idleAnimationEnabled = settings.idleAnimationEnabled,
@@ -466,58 +470,30 @@ fun SettingsScreen(
                 )
                 SettingToggleRow(
                     title = "Idle Breathing Animation",
-                    subtitle = "Subtle battery-efficient idle pulse",
+                    subtitle = "Automatically enters low-power mode when screen is off or battery saver is active",
                     checked = settings.idleAnimationEnabled,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(idleAnimationEnabled = c) } }
+                )
+                Text(
+                    text = "Gestures: Single-tap opens Humera • Double-tap starts background voice capture without opening UI • Long-press opens Settings • Drag to bottom target hides orb.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedSlate
                 )
             }
         }
 
-        // DEVICE PERMISSIONS CENTER
+        // SECTION 6 — PERMISSIONS CENTER
         item {
-            HumeraGlassCard {
-                Text("DEVICE PERMISSIONS", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
-                Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    permissions.forEach { perm ->
-                        val (statusColor, statusLabel) = when (perm.status) {
-                            PermissionStatus.GRANTED -> HoloMint to "GRANTED"
-                            PermissionStatus.NOT_GRANTED -> AlertCrimson to "NOT GRANTED"
-                            PermissionStatus.NEEDS_SETUP -> AmberWarning to "NEEDS SETUP"
-                            PermissionStatus.RESTRICTED -> PlasmaViolet to "RESTRICTED"
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(ObsidianVoid.copy(alpha = 0.72f))
-                                .border(1.dp, GlassBorderSubtle, RoundedCornerShape(14.dp))
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(perm.title, style = MaterialTheme.typography.titleMedium, color = StarlightWhite)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(statusLabel, style = MaterialTheme.typography.labelSmall, color = statusColor)
-                                }
-                                Spacer(Modifier.height(2.dp))
-                                Text(perm.description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            OutlinedButton(
-                                onClick = { onPermissionAction(perm.id) },
-                                modifier = Modifier.testTag("perm_action_${perm.id}")
-                            ) {
-                                Text(perm.actionLabel, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                }
-            }
+            PermissionCenterSection(
+                permissions = permissions,
+                summary = permissionSummary,
+                onPermissionAction = onPermissionAction,
+                onVerifyAllPermissions = onVerifyAllPermissions,
+                onLaunchSetupWizard = onLaunchSetupWizard
+            )
         }
 
-        // AUTOMATION SETTINGS
+        // SECTION 7 — AUTOMATION & MEMORY
         item {
             HumeraGlassCard {
                 Text("AUTOMATION ENGINE", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
@@ -552,7 +528,6 @@ fun SettingsScreen(
             }
         }
 
-        // MEMORY & PERSONALIZATION MANAGER
         item {
             HumeraGlassCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -655,13 +630,13 @@ fun SettingsScreen(
             }
         }
 
-        // PRIVACY & LOCK-SCREEN TRANSPARENCY
+        // SECTION 8 — PRIVACY & SECURITY
         item {
             HumeraGlassCard(borderColor = PlasmaViolet.copy(alpha = 0.6f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Shield, contentDescription = null, tint = PlasmaViolet)
                     Spacer(Modifier.width(8.dp))
-                    Text("PRIVACY & LOCK-SCREEN POLICY", style = MaterialTheme.typography.labelLarge, color = PlasmaViolet)
+                    Text("PRIVACY & SECURITY", style = MaterialTheme.typography.labelLarge, color = PlasmaViolet)
                 }
                 Spacer(Modifier.height(6.dp))
                 SettingToggleRow(
@@ -687,7 +662,7 @@ fun SettingsScreen(
                     Icon(Icons.Default.Lock, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Lock-Screen & Android Limits: Humera never bypasses PIN/biometric locks, never reads password fields or banking OTPs, excludes local databases and Keystore credentials from Android cloud backups, and cannot listen silently after being force-stopped by Android.",
+                        text = "Lock-Screen & Android Limits: Humera never bypasses PIN/biometric locks, never reads password fields or banking OTPs, excludes local databases and Keystore credentials from Android cloud backups, bundles zero GCP credentials, and cannot listen silently after being force-stopped by Android.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -695,7 +670,7 @@ fun SettingsScreen(
             }
         }
 
-        // DIAGNOSTICS, DATA EXPORT, FULL WIPE & ABOUT
+        // SECTION 9 — DIAGNOSTICS, EXPORT & WIPE
         item {
             DiagnosticsAboutSection(
                 settings = settings,
