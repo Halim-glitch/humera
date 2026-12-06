@@ -17,11 +17,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -29,14 +33,18 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.SocketTimeoutException
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Direct HTTPS REST client for the official Google Gemini Developer API (v1beta).
- * Strictly zero Firebase dependencies — authenticates using the `x-goog-api-key` header
- * (never embedding keys in query parameters or logs) and supports SSE streaming, structured JSON,
- * multimodal vision, token usage reporting, and API key validation.
+ * Zero Firebase dependencies — authenticates using the `x-goog-api-key` header, supports paginated
+ * live model discovery (`GET /v1beta/models`), SSE streaming, structured JSON, vision, exact
+ * `modelVersion` extraction, structured Google API error classification, and immediate OkHttp call
+ * cancellation when coroutines cancel.
  */
 class GeminiRestClient(
     private val httpClient: OkHttpClient = defaultHttpClient()
@@ -115,7 +123,13 @@ class GeminiRestClient(
             }
         }
 
-        internal fun parseGenerateResponse(body: String): Pair<String, TokenUsage> {
+        internal data class ParsedGeminiBody(
+            val text: String,
+            val usage: TokenUsage,
+            val actualModelVersion: String?
+        )
+
+        internal fun parseGenerateResponseFull(body: String): ParsedGeminiBody {
             val root = try {
                 JSONObject(body)
             } catch (e: Exception) {
@@ -123,7 +137,13 @@ class GeminiRestClient(
             }
             val text = extractTextFromChunk(root)
             val usage = extractUsageMetadata(root)
-            return text to usage
+            val modelVersion = extractModelVersion(root)
+            return ParsedGeminiBody(text = text, usage = usage, actualModelVersion = modelVersion)
+        }
+
+        internal fun parseGenerateResponse(body: String): Pair<String, TokenUsage> {
+            val parsed = parseGenerateResponseFull(body)
+            return parsed.text to parsed.usage
         }
 
         internal fun extractTextFromChunk(root: JSONObject): String {
@@ -150,31 +170,112 @@ class GeminiRestClient(
             return TokenUsage(promptTokens = prompt, completionTokens = completion, totalTokens = total)
         }
 
-        internal fun mapHttpError(code: Int, rawBody: String): AiProviderException {
-            val msg = extractErrorMessage(rawBody)
-            val lower = msg.lowercase()
+        /**
+         * Strictly extracts Google's server-reported `modelVersion` field from Gemini API JSON/SSE payloads.
+         * Returns null when absent — never fabricates a version string.
+         */
+        internal fun extractModelVersion(root: JSONObject): String? {
+            return root.optString("modelVersion", "").trim().ifBlank { null }
+        }
+
+        /**
+         * Parses structured Google API error payloads (`error.code`, `error.status`, `error.message`,
+         * `error.details`) to accurately classify failures without mis-disabling healthy API keys.
+         */
+        internal fun mapHttpError(
+            code: Int,
+            rawBody: String,
+            retryAfterHeader: String? = null
+        ): AiProviderException {
+            var message = rawBody.take(260).ifBlank { "Unknown Gemini API error" }
+            var apiStatus: String? = null
+            var detailsText = ""
+            var reasonToken = ""
+
+            try {
+                val root = JSONObject(rawBody)
+                val errObj = root.optJSONObject("error")
+                if (errObj != null) {
+                    message = errObj.optString("message", message).ifBlank { message }
+                    apiStatus = errObj.optString("status", "").trim().ifBlank { null }
+                    val detailsArr = errObj.optJSONArray("details")
+                    if (detailsArr != null && detailsArr.length() > 0) {
+                        detailsText = detailsArr.toString()
+                        for (i in 0 until detailsArr.length()) {
+                            val d = detailsArr.optJSONObject(i) ?: continue
+                            val r = d.optString("reason", "").trim()
+                            if (r.isNotEmpty()) {
+                                reasonToken = r
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-JSON error body; fall back to HTTP status + raw text
+            }
+
+            val lowerMsg = message.lowercase()
+            val lowerStatus = apiStatus?.lowercase().orEmpty()
+            val lowerDetails = detailsText.lowercase()
+            val lowerReason = reasonToken.lowercase()
+
+            val retryAfterMs = retryAfterHeader?.trim()?.toLongOrNull()?.let { it * 1000L }
+
+            val isKeyInvalid = code == 401 ||
+                lowerReason == "api_key_invalid" ||
+                lowerReason == "api_key_not_found" ||
+                "api key not valid" in lowerMsg ||
+                "api_key_invalid" in lowerMsg ||
+                "invalid api key" in lowerMsg ||
+                "api key expired" in lowerMsg ||
+                "api key not valid" in lowerDetails
+
+            val isModelNotFound = code == 404 ||
+                lowerStatus == "not_found" ||
+                ("models/" in lowerMsg && ("not found" in lowerMsg || "is not found" in lowerMsg))
+
+            val isUnsupportedOp = (code == 400 || code == 404) && (
+                "not supported for generatecontent" in lowerMsg ||
+                    "not supported for streamgeneratecontent" in lowerMsg ||
+                    "unsupported" in lowerMsg ||
+                    "does not support" in lowerMsg ||
+                    "method is not supported" in lowerMsg
+                )
+
+            val isProjectQuota = ("quota" in lowerMsg || "quota" in lowerDetails || "quotafailure" in lowerDetails ||
+                "limit: 0" in lowerMsg || "daily" in lowerMsg || "per_day" in lowerDetails ||
+                "free_tier" in lowerDetails || "generaterequestsperday" in lowerDetails ||
+                "resource_exhausted" == lowerStatus && ("quota" in lowerMsg || "exhausted" in lowerMsg))
+
+            val isBillingOrPermission = code == 403 && !isKeyInvalid ||
+                lowerStatus == "permission_denied" && !isKeyInvalid ||
+                "billing" in lowerMsg ||
+                "user location is not supported" in lowerMsg ||
+                "country" in lowerMsg && "not supported" in lowerMsg
+
             val kind = when {
-                code == 401 || (code == 403 && ("api key" in lower || "invalid" in lower || "permission" in lower)) ->
-                    AiErrorKind.INVALID_API_KEY
-                code == 400 && ("api key not valid" in lower || "api_key_invalid" in lower) ->
-                    AiErrorKind.INVALID_API_KEY
-                code == 429 && ("quota" in lower || "exhausted" in lower || "daily" in lower) ->
-                    AiErrorKind.QUOTA_EXCEEDED
-                code == 429 -> AiErrorKind.RATE_LIMITED
-                code == 408 || code == 504 -> AiErrorKind.TIMEOUT
+                isKeyInvalid -> AiErrorKind.INVALID_API_KEY
+                isUnsupportedOp -> AiErrorKind.UNSUPPORTED_OPERATION
+                isModelNotFound -> AiErrorKind.MODEL_NOT_FOUND
+                isBillingOrPermission -> AiErrorKind.PERMISSION_RESTRICTED
+                code == 429 && isProjectQuota -> AiErrorKind.QUOTA_EXCEEDED
+                code == 429 || lowerStatus == "resource_exhausted" -> AiErrorKind.RATE_LIMITED
+                code == 503 || lowerStatus == "unavailable" || "overloaded" in lowerMsg -> AiErrorKind.MODEL_UNAVAILABLE
+                code == 408 || code == 504 || lowerStatus == "deadline_exceeded" -> AiErrorKind.TIMEOUT
                 code in 500..599 -> AiErrorKind.SERVER_ERROR
                 else -> AiErrorKind.BAD_REQUEST
             }
-            return AiProviderException(kind = kind, httpCode = code, message = "Gemini HTTP $code: $msg")
-        }
 
-        private fun extractErrorMessage(rawBody: String): String {
-            return try {
-                val root = JSONObject(rawBody)
-                root.optJSONObject("error")?.optString("message").orEmpty().ifBlank { rawBody.take(240) }
-            } catch (_: Exception) {
-                rawBody.take(240).ifBlank { "Unknown Gemini API error" }
-            }
+            return AiProviderException(
+                kind = kind,
+                httpCode = code,
+                message = "Gemini HTTP $code${apiStatus?.let { " ($it)" } ?: ""}: $message",
+                apiStatus = apiStatus,
+                errorDetails = detailsText.take(300).ifBlank { null },
+                isProjectLevelQuota = (kind == AiErrorKind.QUOTA_EXCEEDED && isProjectQuota),
+                retryAfterMs = retryAfterMs
+            )
         }
     }
 
@@ -183,13 +284,42 @@ class GeminiRestClient(
         return UrlSecurityValidator.validateHttpsBaseUrl(raw)
     }
 
+    /**
+     * Fetches a single page of live Gemini Developer API models (`GET /v1beta/models`).
+     */
+    suspend fun listModels(
+        apiKey: String,
+        customBaseUrl: String? = null,
+        pageToken: String? = null,
+        pageSize: Int = 100
+    ): GeminiModelsPage = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl(customBaseUrl)
+        val url = buildString {
+            append("$baseUrl/v1beta/models?pageSize=${pageSize.coerceIn(1, 200)}")
+            if (!pageToken.isNullOrBlank()) {
+                append("&pageToken=")
+                append(URLEncoder.encode(pageToken, "UTF-8"))
+            }
+        }
+        val httpRequest = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
+            .get()
+            .build()
+
+        executeCallSafe(httpRequest) { response ->
+            val body = response.body?.string().orEmpty()
+            GeminiModelRegistry.parseModelsPageJson(body)
+        }
+    }
+
     override suspend fun streamChat(
         request: AiChatRequest,
         apiKey: String,
         onPartial: (String) -> Unit
     ): AiCompletionResult = withContext(Dispatchers.IO) {
         val baseUrl = resolveBaseUrl(request.customBaseUrl)
-        val model = request.model.trim().ifBlank { AiProviderType.GEMINI.defaultModel }
+        val model = GeminiModelRegistry.normalizeModelId(request.model).ifBlank { AiProviderType.GEMINI.defaultModel }
         val url = "$baseUrl/v1beta/models/$model:streamGenerateContent?alt=sse"
         val payload = buildChatPayload(request).toString()
 
@@ -200,31 +330,43 @@ class GeminiRestClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         executeCallSafe(httpRequest) { response ->
             val stream = response.body?.byteStream()
                 ?: throw AiProviderException(AiErrorKind.MALFORMED_RESPONSE, response.code, "Empty Gemini stream body.")
             val fullBuffer = StringBuilder()
             var latestUsage = TokenUsage()
+            var actualModelVersion: String? = null
+            var lastEmittedLength = 0
 
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     currentCoroutineContext().ensureActive()
                     val trimmed = line?.trim().orEmpty()
-                    if (!trimmed.startsWith("data:")) continue
+                    if (trimmed.isEmpty() || trimmed.startsWith(":") || !trimmed.startsWith("data:")) continue
                     val dataJson = trimmed.removePrefix("data:").trim()
                     if (dataJson.isEmpty() || dataJson == "[DONE]") continue
                     try {
                         val obj = JSONObject(dataJson)
+                        val mv = extractModelVersion(obj)
+                        if (!mv.isNullOrBlank()) actualModelVersion = mv
+
                         val delta = extractTextFromChunk(obj)
                         if (delta.isNotEmpty()) {
-                            fullBuffer.append(delta)
-                            onPartial(fullBuffer.toString())
+                            // Guard against duplicate full-chunk replays on SSE endpoints
+                            if (fullBuffer.isEmpty() || !fullBuffer.toString().endsWith(delta) || delta.length < 16) {
+                                fullBuffer.append(delta)
+                            }
+                            if (fullBuffer.length > lastEmittedLength) {
+                                lastEmittedLength = fullBuffer.length
+                                onPartial(fullBuffer.toString())
+                            }
                         }
                         val u = extractUsageMetadata(obj)
                         if (u.totalTokens > 0) latestUsage = u
                     } catch (_: Exception) {
-                        // Skip non-JSON SSE keepalive comments gracefully
+                        // Skip malformed SSE keepalive / partial frame gracefully without crashing
                     }
                 }
             }
@@ -237,7 +379,9 @@ class GeminiRestClient(
                 text = finalText,
                 modelUsed = model,
                 provider = AiProviderType.GEMINI,
-                tokenUsage = latestUsage
+                tokenUsage = latestUsage,
+                actualModelVersion = actualModelVersion,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             )
         }
     }
@@ -247,7 +391,7 @@ class GeminiRestClient(
         apiKey: String
     ): AiCompletionResult = withContext(Dispatchers.IO) {
         val baseUrl = resolveBaseUrl(request.customBaseUrl)
-        val model = request.model.trim().ifBlank { AiProviderType.GEMINI.defaultModel }
+        val model = GeminiModelRegistry.normalizeModelId(request.model).ifBlank { AiProviderType.GEMINI.defaultModel }
         val url = "$baseUrl/v1beta/models/$model:generateContent"
         val payload = buildJsonPayload(request).toString()
 
@@ -257,14 +401,20 @@ class GeminiRestClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         executeCallSafe(httpRequest) { response ->
             val body = response.body?.string().orEmpty()
-            val (text, usage) = parseGenerateResponse(body)
+            val parsed = parseGenerateResponseFull(body)
+            if (parsed.text.isBlank()) {
+                throw AiProviderException(AiErrorKind.MALFORMED_RESPONSE, response.code, "Gemini returned an empty JSON body.")
+            }
             AiCompletionResult(
-                text = stripCodeFences(text),
+                text = parsed.text.trim(),
                 modelUsed = model,
                 provider = AiProviderType.GEMINI,
-                tokenUsage = usage
+                tokenUsage = parsed.usage,
+                actualModelVersion = parsed.actualModelVersion,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             )
         }
     }
@@ -277,21 +427,23 @@ class GeminiRestClient(
             throw AiProviderException(AiErrorKind.BAD_REQUEST, message = "Bitmap was recycled before vision request.")
         }
         val baseUrl = resolveBaseUrl(request.customBaseUrl)
-        val model = request.model.trim().ifBlank { AiProviderType.GEMINI.defaultModel }
+        val model = GeminiModelRegistry.normalizeModelId(request.model).ifBlank { AiProviderType.GEMINI.defaultModel }
         val url = "$baseUrl/v1beta/models/$model:generateContent"
 
-        val base64Jpeg = encodeBitmapToJpegBase64(request.bitmap)
+        val baos = ByteArrayOutputStream()
+        request.bitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+        val base64Jpeg = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+
         val parts = JSONArray()
+            .put(JSONObject().put("text", request.prompt))
             .put(
                 JSONObject().put(
                     "inlineData",
-                    JSONObject().apply {
-                        put("mimeType", "image/jpeg")
-                        put("data", base64Jpeg)
-                    }
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", base64Jpeg)
                 )
             )
-            .put(JSONObject().put("text", request.prompt))
 
         val payload = JSONObject().apply {
             if (request.systemInstruction.isNotBlank()) {
@@ -305,7 +457,7 @@ class GeminiRestClient(
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", request.temperature.coerceIn(0f, 1.5f).toDouble())
-                    put("maxOutputTokens", request.maxOutputTokens.coerceIn(256, 8192))
+                    put("maxOutputTokens", request.maxOutputTokens.coerceIn(256, 4096))
                     put("responseMimeType", "application/json")
                 }
             )
@@ -317,14 +469,20 @@ class GeminiRestClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         executeCallSafe(httpRequest) { response ->
             val body = response.body?.string().orEmpty()
-            val (text, usage) = parseGenerateResponse(body)
+            val parsed = parseGenerateResponseFull(body)
+            if (parsed.text.isBlank()) {
+                throw AiProviderException(AiErrorKind.MALFORMED_RESPONSE, response.code, "Gemini Vision returned empty content.")
+            }
             AiCompletionResult(
-                text = stripCodeFences(text),
+                text = parsed.text.trim(),
                 modelUsed = model,
                 provider = AiProviderType.GEMINI,
-                tokenUsage = usage
+                tokenUsage = parsed.usage,
+                actualModelVersion = parsed.actualModelVersion,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             )
         }
     }
@@ -334,69 +492,81 @@ class GeminiRestClient(
         customBaseUrl: String?
     ): KeyValidationResult = withContext(Dispatchers.IO) {
         try {
-            val baseUrl = resolveBaseUrl(customBaseUrl)
-            val request = Request.Builder()
-                .url("$baseUrl/v1beta/models?pageSize=1")
-                .addHeader("x-goog-api-key", apiKey)
-                .get()
-                .build()
-            httpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (response.isSuccessful) {
-                    KeyValidationResult(true, "Verified with Google Gemini API.", response.code)
-                } else {
-                    val err = mapHttpError(response.code, body)
-                    KeyValidationResult(false, err.message, response.code)
-                }
-            }
+            val page = listModels(apiKey = apiKey, customBaseUrl = customBaseUrl, pageSize = 50)
+            val usableCount = page.models.count { !GeminiModelRegistry.isExcludedFromTextChat(it.modelId, it.description) }
+            KeyValidationResult(
+                isValid = true,
+                message = "Gemini API key verified ($usableCount chat-capable models discovered).",
+                httpCode = 200,
+                discoveredModelCount = usableCount
+            )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: AiProviderException) {
+            KeyValidationResult(false, e.message, e.httpCode)
         } catch (e: Exception) {
-            KeyValidationResult(false, e.localizedMessage ?: "Network error while validating Gemini key.")
+            KeyValidationResult(false, "Validation failed: ${e.localizedMessage ?: "Network error"}")
         }
     }
 
+    /**
+     * Executes an OkHttp request asynchronously with immediate `call.cancel()` when the calling coroutine
+     * is cancelled, preventing leaked sockets or zombie streaming requests.
+     */
     private suspend fun <T> executeCallSafe(
         request: Request,
-        onSuccess: suspend (okhttp3.Response) -> T
+        onSuccess: suspend (Response) -> T
     ): T {
         val call = httpClient.newCall(request)
-        try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errorBody = response.body?.string().orEmpty()
-                    throw mapHttpError(response.code, errorBody)
-                }
-                return onSuccess(response)
-            }
+        val response = try {
+            awaitResponseCancellable(call)
         } catch (e: CancellationException) {
-            call.cancel()
-            throw e
-        } catch (e: AiProviderException) {
             throw e
         } catch (e: SocketTimeoutException) {
             throw AiProviderException(AiErrorKind.TIMEOUT, message = "Gemini request timed out.", cause = e)
         } catch (e: UnknownHostException) {
             throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "No internet connection to Gemini API.", cause = e)
         } catch (e: IOException) {
-            throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "Network I/O error: ${e.localizedMessage}", cause = e)
+            currentCoroutineContext().ensureActive()
+            throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "Network error communicating with Gemini: ${e.localizedMessage}", cause = e)
+        }
+
+        return response.use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = try {
+                    resp.body?.string().orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                throw mapHttpError(resp.code, errBody, resp.header("Retry-After"))
+            }
+            onSuccess(resp)
         }
     }
 
-    private fun encodeBitmapToJpegBase64(bitmap: Bitmap): String {
-        val baos = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-        return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-    }
+    private suspend fun awaitResponseCancellable(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
 
-    private fun stripCodeFences(raw: String): String {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("```")) return trimmed
-        return trimmed
-            .removePrefix("```json")
-            .removePrefix("```JSON")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-    }
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        try {
+                            response.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            })
+        }
 }

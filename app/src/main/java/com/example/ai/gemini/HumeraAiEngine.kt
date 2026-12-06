@@ -14,6 +14,8 @@ import com.example.ai.provider.AiProviderException
 import com.example.ai.provider.AiProviderType
 import com.example.ai.provider.AiTurn
 import com.example.ai.provider.AiVisionRequest
+import com.example.ai.provider.FailoverStatusUpdate
+import com.example.ai.provider.GeminiOperationType
 import com.example.ai.provider.KeyValidationResult
 import com.example.ai.provider.OpenAiCompatibleRestClient
 import com.example.core.database.ConversationMessageEntity
@@ -28,6 +30,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withTimeout
 import org.json.JSONException
 import org.json.JSONObject
@@ -37,6 +40,7 @@ private const val TAG = "HumeraAiEngine"
 
 /**
  * Centralized, configurable AI model catalog for direct HTTPS REST providers (Zero Firebase).
+ * Never rejects modern Gemini model prefixes (e.g., gemini-3.5-*, gemini-3.8-*, gemini-4-*).
  */
 object HumeraModelConfig {
     const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
@@ -49,14 +53,20 @@ object HumeraModelConfig {
 
     fun modelsForProvider(provider: AiProviderType): List<String> = provider.suggestedModels
 
+    /**
+     * Normalizes a user-configured or discovered model ID without blocking valid/new generation
+     * prefixes (such as gemini-3.5-*, gemini-3.8-*, gemini-4-hydrogen). Only replaces blank/malformed
+     * identifiers or legacy retired v1.0 IDs.
+     */
     fun resolveModel(provider: AiProviderType, requested: String): String {
-        val trimmed = requested.trim()
-        // Reject retired/non-existent legacy identifiers gracefully while allowing user-entered valid model IDs
-        val retiredPrefixes = listOf("gemini-1.0", "gemini-1.5", "gemini-pro-vision", "gemini-4-hydrogen", "gemini-3.5-", "gemini-3.8-")
-        if (trimmed.isEmpty() || retiredPrefixes.any { trimmed.startsWith(it, ignoreCase = true) }) {
+        val clean = GeminiModelRegistry.normalizeModelId(requested)
+        if (clean.isEmpty() || !GeminiModelRegistry.isValidModelIdFormat(clean)) {
             return provider.defaultModel
         }
-        return trimmed
+        if (provider == AiProviderType.GEMINI && GeminiModelRegistry.isRetiredForAutoFallback(clean)) {
+            return provider.defaultModel
+        }
+        return clean
     }
 
     fun fallbackModelFor(provider: AiProviderType, primaryModel: String): String {
@@ -87,6 +97,7 @@ object AiFailoverRunner {
         if (e is AiProviderException) {
             return e.kind == AiErrorKind.RATE_LIMITED ||
                 e.kind == AiErrorKind.QUOTA_EXCEEDED ||
+                e.kind == AiErrorKind.MODEL_UNAVAILABLE ||
                 e.kind == AiErrorKind.SERVER_ERROR ||
                 e.kind == AiErrorKind.TIMEOUT
         }
@@ -155,7 +166,9 @@ object TaskPlanValidator {
         val taskPlan: TaskPlan,
         val assistantReply: String,
         val detectedLanguage: String,
-        val clarificationQuestion: String = ""
+        val clarificationQuestion: String = "",
+        val actualModelVersion: String? = null,
+        val modelUsed: String = ""
     )
 
     fun parseCommandPlanJson(
@@ -319,17 +332,31 @@ object TaskPlanValidator {
 }
 
 /**
- * Centralized AI orchestrator supporting Gemini Developer API, Groq, and OpenAI-compatible / Backend Proxy
- * providers with Keystore-encrypted multi-key rotation, quota protection, exponential retry, and token tracking.
+ * Centralized AI orchestrator supporting dynamic Gemini model discovery & multi-model failover,
+ * Groq, and OpenAI-compatible / Backend Proxy providers with Android Keystore multi-key rotation.
  */
 class HumeraAiEngine(
     private val keyManager: ApiKeyManager,
+    private val geminiRestClient: GeminiRestClient = GeminiRestClient(),
     private val clients: Map<AiProviderType, AiProviderClient> = mapOf(
-        AiProviderType.GEMINI to GeminiRestClient(),
+        AiProviderType.GEMINI to geminiRestClient,
         AiProviderType.GROQ to OpenAiCompatibleRestClient(AiProviderType.GROQ),
         AiProviderType.OPENAI_COMPATIBLE to OpenAiCompatibleRestClient(AiProviderType.OPENAI_COMPATIBLE)
-    )
+    ),
+    val modelRegistry: GeminiModelRegistry = GeminiModelRegistry(),
+    val healthManager: GeminiModelHealthManager = GeminiModelHealthManager()
 ) {
+    private val geminiFailoverEngine = GeminiFailoverEngine(
+        keyManager = keyManager,
+        modelRegistry = modelRegistry,
+        healthManager = healthManager,
+        pageFetcher = { apiKey, customBaseUrl, pageToken ->
+            geminiRestClient.listModels(apiKey = apiKey, customBaseUrl = customBaseUrl, pageToken = pageToken)
+        }
+    )
+
+    val geminiCatalogue: StateFlow<GeminiCatalogueSnapshot> = modelRegistry.catalogueSnapshot
+    val geminiTelemetry: StateFlow<GeminiRuntimeTelemetry> = healthManager.telemetry
 
     fun clientFor(provider: AiProviderType): AiProviderClient {
         return clients[provider] ?: throw AiProviderException(
@@ -346,7 +373,84 @@ class HumeraAiEngine(
             customBaseUrl = resolved.customBaseUrl.ifBlank { null }
         )
         keyManager.markValidationResult(keyId, result.isValid, result.message)
+        if (result.isValid && resolved.provider == AiProviderType.GEMINI) {
+            try {
+                modelRegistry.discoverModelsForKey(
+                    keyId = resolved.id,
+                    apiKey = resolved.rawKey,
+                    customBaseUrl = resolved.customBaseUrl.ifBlank { null },
+                    forceRefresh = true,
+                    pageFetcher = { k, base, token -> geminiRestClient.listModels(k, base, token) }
+                )
+            } catch (_: Exception) {
+                // Non-fatal: key validation succeeded even if full pagination hits a transient error
+            }
+        }
         return result
+    }
+
+    /** Manually refreshes live Gemini model catalogue across all enabled Gemini API keys. */
+    suspend fun refreshGeminiModels(forceRefresh: Boolean = true): Pair<Int, String> {
+        val keys = keyManager.getEligibleKeysForRotation(AiProviderType.GEMINI)
+        if (keys.isEmpty()) {
+            return 0 to "Add and enable at least one Gemini API key to discover live models."
+        }
+        var lastError: String? = null
+        for (key in keys) {
+            try {
+                modelRegistry.discoverModelsForKey(
+                    keyId = key.id,
+                    apiKey = key.rawKey,
+                    customBaseUrl = key.customBaseUrl.ifBlank { null },
+                    forceRefresh = forceRefresh,
+                    pageFetcher = { k, base, token -> geminiRestClient.listModels(k, base, token) }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e.message
+            }
+        }
+        val count = modelRegistry.getAllCachedModels().size
+        return if (count > 0) {
+            count to "Discovered $count compatible Gemini model(s) from live API."
+        } else {
+            0 to (lastError ?: "No compatible Gemini models returned by the API.")
+        }
+    }
+
+    /** Tests a specific Gemini model ID using active keys and returns exact modelVersion + latency. */
+    suspend fun testGeminiModel(modelId: String, settings: HumeraSettings): Pair<Boolean, String> {
+        val cleanModel = GeminiModelRegistry.normalizeModelId(modelId)
+        if (!GeminiModelRegistry.isValidModelIdFormat(cleanModel)) {
+            return false to "Invalid model ID format: \"$modelId\"."
+        }
+        val keys = keyManager.getEligibleKeysForRotation(AiProviderType.GEMINI)
+        if (keys.isEmpty()) {
+            return false to "No healthy Gemini API key configured."
+        }
+        val key = keys.first()
+        val start = System.currentTimeMillis()
+        return try {
+            val res = geminiRestClient.generateStructuredJson(
+                request = AiJsonRequest(
+                    model = cleanModel,
+                    systemInstruction = "Respond with strict JSON: {\"ok\": true}",
+                    prompt = "Health ping",
+                    temperature = 0.0f,
+                    maxOutputTokens = 128,
+                    customBaseUrl = key.customBaseUrl.ifBlank { null }
+                ),
+                apiKey = key.rawKey
+            )
+            val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val versionLabel = res.displayModelVersion
+            true to "Model $cleanModel responded in ${latency}ms ($versionLabel)."
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false to "Test failed for $cleanModel: ${e.message ?: "Request error"}"
+        }
     }
 
     suspend fun streamConversation(
@@ -354,21 +458,48 @@ class HumeraAiEngine(
         historyEntities: List<ConversationMessageEntity>,
         settings: HumeraSettings,
         memories: List<MemoryItemEntity>,
-        onPartialResponse: (String) -> Unit
+        onPartialResponse: (String) -> Unit,
+        onResetPartial: () -> Unit = {},
+        onStatusUpdate: (FailoverStatusUpdate) -> Unit = {}
     ): AiCompletionResult {
         val provider = AiProviderType.fromId(settings.selectedProvider)
-        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
-        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
         val systemPrompt = HumeraSystemPrompts.buildConversationSystemPrompt(settings, memories)
         val history = historyEntities
             .filter { it.role == "user" || it.role == "assistant" }
             .takeLast(14)
             .map { AiTurn(role = it.role, text = it.content) }
 
+        if (provider == AiProviderType.GEMINI) {
+            return geminiFailoverEngine.execute(
+                client = clientFor(AiProviderType.GEMINI),
+                settings = settings,
+                operation = GeminiOperationType.STREAM_GENERATE_CONTENT,
+                onStatusUpdate = onStatusUpdate,
+                onResetPartial = onResetPartial
+            ) { client, resolvedKey, modelToUse ->
+                client.streamChat(
+                    request = AiChatRequest(
+                        model = modelToUse,
+                        systemInstruction = systemPrompt,
+                        history = history,
+                        userMessage = userMessage,
+                        temperature = settings.creativity,
+                        maxOutputTokens = settings.maxOutputTokens,
+                        customBaseUrl = resolvedKey.customBaseUrl.ifBlank { null }
+                    ),
+                    apiKey = resolvedKey.rawKey,
+                    onPartial = onPartialResponse
+                )
+            }
+        }
+
+        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
+        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
         return executeAcrossKeyPool(
             provider = provider,
             primaryModel = primaryModel,
-            fallbackModel = fallbackModel
+            fallbackModel = fallbackModel,
+            onResetPartial = onResetPartial
         ) { client, resolvedKey, modelToUse ->
             val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
             client.streamChat(
@@ -390,11 +521,10 @@ class HumeraAiEngine(
     suspend fun planCommand(
         userPrompt: String,
         settings: HumeraSettings,
-        knownAppAliases: Map<String, String>
+        knownAppAliases: Map<String, String>,
+        onStatusUpdate: (FailoverStatusUpdate) -> Unit = {}
     ): TaskPlanValidator.ParsedCommandPlan {
         val provider = AiProviderType.fromId(settings.selectedProvider)
-        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
-        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
         val systemPrompt = HumeraSystemPrompts.buildActionPlannerSystemPrompt(
             settings = settings,
             maxTasks = settings.maxTaskCount,
@@ -406,40 +536,65 @@ class HumeraAiEngine(
         } else ""
         val prompt = "User request: $userPrompt$aliasContext"
 
-        val result = executeAcrossKeyPool(
-            provider = provider,
-            primaryModel = primaryModel,
-            fallbackModel = fallbackModel
-        ) { client, resolvedKey, modelToUse ->
-            val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
-            client.generateStructuredJson(
-                request = AiJsonRequest(
-                    model = modelToUse,
-                    systemInstruction = systemPrompt,
-                    prompt = prompt,
-                    temperature = 0.2f,
-                    maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
-                    customBaseUrl = effectiveBaseUrl
-                ),
-                apiKey = resolvedKey.rawKey
-            )
+        val result = if (provider == AiProviderType.GEMINI) {
+            geminiFailoverEngine.execute(
+                client = clientFor(AiProviderType.GEMINI),
+                settings = settings,
+                operation = GeminiOperationType.GENERATE_CONTENT,
+                onStatusUpdate = onStatusUpdate
+            ) { client, resolvedKey, modelToUse ->
+                client.generateStructuredJson(
+                    request = AiJsonRequest(
+                        model = modelToUse,
+                        systemInstruction = systemPrompt,
+                        prompt = prompt,
+                        temperature = 0.2f,
+                        maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
+                        customBaseUrl = resolvedKey.customBaseUrl.ifBlank { null }
+                    ),
+                    apiKey = resolvedKey.rawKey
+                )
+            }
+        } else {
+            val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
+            val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
+            executeAcrossKeyPool(
+                provider = provider,
+                primaryModel = primaryModel,
+                fallbackModel = fallbackModel
+            ) { client, resolvedKey, modelToUse ->
+                val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
+                client.generateStructuredJson(
+                    request = AiJsonRequest(
+                        model = modelToUse,
+                        systemInstruction = systemPrompt,
+                        prompt = prompt,
+                        temperature = 0.2f,
+                        maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
+                        customBaseUrl = effectiveBaseUrl
+                    ),
+                    apiKey = resolvedKey.rawKey
+                )
+            }
         }
 
-        return TaskPlanValidator.parseCommandPlanJson(result.text, settings.maxTaskCount)
+        return TaskPlanValidator.parseCommandPlanJson(result.text, settings.maxTaskCount).copy(
+            actualModelVersion = result.actualModelVersion,
+            modelUsed = result.modelUsed
+        )
     }
 
     suspend fun analyzeImage(
         bitmap: Bitmap,
         instruction: String,
         settings: HumeraSettings,
-        accessibilityHierarchyContext: String = ""
+        accessibilityHierarchyContext: String = "",
+        onStatusUpdate: (FailoverStatusUpdate) -> Unit = {}
     ): ScreenAnalysisResult {
         if (bitmap.isRecycled) {
             throw IllegalArgumentException("Captured image buffer was recycled before analysis.")
         }
         val provider = AiProviderType.fromId(settings.selectedProvider)
-        val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
-        val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
         val scaled = scaleBitmapForVision(bitmap)
         val createdCopy = scaled !== bitmap
 
@@ -451,24 +606,48 @@ class HumeraAiEngine(
                     append(accessibilityHierarchyContext.take(1500))
                 }
             }
-            val result = executeAcrossKeyPool(
-                provider = provider,
-                primaryModel = primaryModel,
-                fallbackModel = fallbackModel
-            ) { client, resolvedKey, modelToUse ->
-                val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
-                client.analyzeVision(
-                    request = AiVisionRequest(
-                        model = modelToUse,
-                        systemInstruction = HumeraSystemPrompts.buildVisionSystemPrompt(),
-                        prompt = fullPrompt,
-                        bitmap = scaled,
-                        temperature = 0.3f,
-                        maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
-                        customBaseUrl = effectiveBaseUrl
-                    ),
-                    apiKey = resolvedKey.rawKey
-                )
+            val result = if (provider == AiProviderType.GEMINI) {
+                geminiFailoverEngine.execute(
+                    client = clientFor(AiProviderType.GEMINI),
+                    settings = settings,
+                    operation = GeminiOperationType.VISION_GENERATE_CONTENT,
+                    onStatusUpdate = onStatusUpdate
+                ) { client, resolvedKey, modelToUse ->
+                    client.analyzeVision(
+                        request = AiVisionRequest(
+                            model = modelToUse,
+                            systemInstruction = HumeraSystemPrompts.buildVisionSystemPrompt(),
+                            prompt = fullPrompt,
+                            bitmap = scaled,
+                            temperature = 0.3f,
+                            maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
+                            customBaseUrl = resolvedKey.customBaseUrl.ifBlank { null }
+                        ),
+                        apiKey = resolvedKey.rawKey
+                    )
+                }
+            } else {
+                val primaryModel = HumeraModelConfig.resolveModel(provider, settings.selectedModel)
+                val fallbackModel = HumeraModelConfig.fallbackModelFor(provider, primaryModel)
+                executeAcrossKeyPool(
+                    provider = provider,
+                    primaryModel = primaryModel,
+                    fallbackModel = fallbackModel
+                ) { client, resolvedKey, modelToUse ->
+                    val effectiveBaseUrl = resolvedKey.customBaseUrl.ifBlank { settings.customProviderBaseUrl }.ifBlank { null }
+                    client.analyzeVision(
+                        request = AiVisionRequest(
+                            model = modelToUse,
+                            systemInstruction = HumeraSystemPrompts.buildVisionSystemPrompt(),
+                            prompt = fullPrompt,
+                            bitmap = scaled,
+                            temperature = 0.3f,
+                            maxOutputTokens = settings.maxOutputTokens.coerceAtLeast(1024),
+                            customBaseUrl = effectiveBaseUrl
+                        ),
+                        apiKey = resolvedKey.rawKey
+                    )
+                }
             }
             return TaskPlanValidator.parseVisionAnalysisJson(result.text)
         } finally {
@@ -479,14 +658,15 @@ class HumeraAiEngine(
     }
 
     /**
-     * Rotates through eligible enabled API keys for [provider], applying cooldowns/quota locks on failures,
-     * retrying transient errors with exponential backoff, and falling back to [fallbackModel] when needed.
+     * Rotates through eligible enabled API keys for [provider] (used by Groq / OpenAI-compatible
+     * providers and key-rotation unit tests).
      */
     internal suspend fun executeAcrossKeyPool(
         provider: AiProviderType,
         primaryModel: String,
         fallbackModel: String,
         timeoutMs: Long = HumeraModelConfig.PRIMARY_TIMEOUT_MS,
+        onResetPartial: () -> Unit = {},
         invoke: suspend (AiProviderClient, ResolvedApiKey, String) -> AiCompletionResult
     ): AiCompletionResult {
         val client = clientFor(provider)
@@ -494,15 +674,16 @@ class HumeraAiEngine(
         if (eligibleKeys.isEmpty()) {
             val totalConfigured = keyManager.countAllKeys(provider)
             val msg = if (totalConfigured == 0) {
-                "No ${provider.displayName} API key configured. Open Settings -> API Keys to add a key, or enable Offline Mode."
+                "No ${provider.displayName} API key configured. Open Settings -> AI Engine & Vault to add a key, or enable Offline Mode."
             } else {
-                "All $totalConfigured ${provider.displayName} API key(s) are currently disabled, quota-exhausted, or in cooldown. Review Settings -> API Keys."
+                "All $totalConfigured ${provider.displayName} API key(s) are currently disabled, quota-exhausted, or in cooldown. Review Settings -> AI Engine & Vault."
             }
             throw AiProviderException(AiErrorKind.NO_ACTIVE_KEYS, message = msg)
         }
 
         var lastError: Throwable? = null
         val modelsToTry = listOf(primaryModel, fallbackModel).distinct()
+        var attemptIndex = 0
 
         for ((keyIndex, key) in eligibleKeys.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -510,6 +691,8 @@ class HumeraAiEngine(
 
             for (model in modelsToTry) {
                 currentCoroutineContext().ensureActive()
+                if (attemptIndex > 0) onResetPartial()
+                attemptIndex++
                 try {
                     val result = withTimeout(timeoutMs) {
                         invoke(client, key, model)
@@ -517,11 +700,11 @@ class HumeraAiEngine(
                     keyManager.recordSuccess(
                         keyId = key.id,
                         provider = provider,
-                        model = result.modelUsed,
+                        model = result.actualModelVersion ?: result.modelUsed,
                         promptTokens = result.tokenUsage.promptTokens,
                         completionTokens = result.tokenUsage.completionTokens
                     )
-                    return result.copy(keyLabelUsed = key.label)
+                    return result.copy(keyLabelUsed = key.label, attemptsCount = attemptIndex)
                 } catch (e: TimeoutCancellationException) {
                     currentCoroutineContext().ensureActive()
                     lastError = AiProviderException(AiErrorKind.TIMEOUT, message = "AI request timed out on $model.", cause = e)
@@ -531,24 +714,24 @@ class HumeraAiEngine(
                     throw e
                 } catch (e: AiProviderException) {
                     lastError = e
-                    keyManager.recordFailure(key.id, e.kind, e.message)
                     when (e.kind) {
                         AiErrorKind.QUOTA_EXCEEDED,
                         AiErrorKind.RATE_LIMITED,
                         AiErrorKind.INVALID_API_KEY -> {
-                            // Immediately rotate to next healthy key instead of hammering this key
+                            keyManager.recordFailure(key.id, e.kind, e.message)
                             keyFailedPermanentlyOrQuota = true
                             break
                         }
-                        AiErrorKind.NETWORK_UNAVAILABLE -> {
-                            // Offline / DNS failure won't be fixed by rotating keys
-                            throw e
+                        AiErrorKind.NETWORK_UNAVAILABLE -> throw e
+                        AiErrorKind.MODEL_NOT_FOUND, AiErrorKind.UNSUPPORTED_OPERATION, AiErrorKind.PERMISSION_RESTRICTED -> {
+                            // Do NOT disable key for model-specific error; try next model
+                            continue
                         }
-                        AiErrorKind.SERVER_ERROR, AiErrorKind.TIMEOUT -> {
+                        AiErrorKind.SERVER_ERROR, AiErrorKind.MODEL_UNAVAILABLE, AiErrorKind.TIMEOUT -> {
+                            keyManager.recordFailure(key.id, e.kind, e.message)
                             delay((300L * (keyIndex + 1)).coerceAtMost(1500L))
                         }
                         else -> {
-                            // Bad request / malformed response on primary model -> try fallback model once
                             if (model == modelsToTry.last()) throw e
                         }
                     }

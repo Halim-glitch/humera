@@ -53,6 +53,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.ai.gemini.GeminiCatalogueSnapshot
+import com.example.ai.gemini.GeminiRuntimeTelemetry
 import com.example.ai.provider.AiProviderType
 import com.example.core.database.ApiKeyEntity
 import com.example.core.database.MemoryItemEntity
@@ -95,6 +97,10 @@ fun SettingsScreen(
     isEnrollingWakeWord: Boolean = false,
     wakeEnrollmentBanner: String? = null,
     exportedDataJson: String? = null,
+    geminiCatalogue: GeminiCatalogueSnapshot = GeminiCatalogueSnapshot(),
+    geminiTelemetry: GeminiRuntimeTelemetry = GeminiRuntimeTelemetry(),
+    isTestingModel: Boolean = false,
+    modelTestBanner: String? = null,
     onUpdateSettings: ((HumeraSettings) -> HumeraSettings) -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
     onToggleVoiceActivation: (Boolean) -> Unit = {},
@@ -105,6 +111,9 @@ fun SettingsScreen(
     onSetApiKeyEnabled: (Long, Boolean) -> Unit = { _, _ -> },
     onValidateApiKey: (Long) -> Unit = {},
     onResetApiKeyHealth: (Long) -> Unit = {},
+    onRefreshGeminiModels: () -> Unit = {},
+    onTestGeminiModel: (String) -> Unit = {},
+    onResetGeminiModelHealth: () -> Unit = {},
     onPermissionAction: (String) -> Unit,
     onAddMemory: (String, String, String) -> Boolean,
     onDeleteMemory: (Long) -> Unit,
@@ -156,6 +165,7 @@ fun SettingsScreen(
                 totalTokensUsed = totalTokensUsed,
                 validatingKeyId = validatingKeyId,
                 keyValidationBanner = keyValidationBanner,
+                discoveredGeminiModels = geminiCatalogue.discoveredModels.map { it.modelId },
                 onUpdateSettings = onUpdateSettings,
                 onAddApiKey = onAddApiKey,
                 onDeleteApiKey = onDeleteApiKey,
@@ -163,6 +173,23 @@ fun SettingsScreen(
                 onValidateApiKey = onValidateApiKey,
                 onResetApiKeyHealth = onResetApiKeyHealth
             )
+        }
+
+        // GEMINI MODEL MANAGEMENT & AUTOMATIC FAILOVER DASHBOARD
+        if (AiProviderType.fromId(settings.selectedProvider) == AiProviderType.GEMINI) {
+            item {
+                GeminiModelDashboardSection(
+                    settings = settings,
+                    catalogue = geminiCatalogue,
+                    telemetry = geminiTelemetry,
+                    isTestingModel = isTestingModel,
+                    modelTestBanner = modelTestBanner,
+                    onUpdateSettings = onUpdateSettings,
+                    onRefreshModels = onRefreshGeminiModels,
+                    onTestSelectedModel = onTestGeminiModel,
+                    onResetModelHealth = onResetGeminiModelHealth
+                )
+            }
         }
 
         // AI RESPONSE TUNING

@@ -75,6 +75,7 @@ fun ApiKeyManagerSection(
     totalTokensUsed: Long,
     validatingKeyId: Long?,
     keyValidationBanner: String?,
+    discoveredGeminiModels: List<String> = emptyList(),
     onUpdateSettings: ((HumeraSettings) -> HumeraSettings) -> Unit,
     onAddApiKey: (AiProviderType, String, String, String) -> Unit,
     onDeleteApiKey: (Long) -> Unit,
@@ -83,7 +84,13 @@ fun ApiKeyManagerSection(
     onResetApiKeyHealth: (Long) -> Unit
 ) {
     val activeProvider = AiProviderType.fromId(settings.selectedProvider)
-    val suggestedModels = HumeraModelConfig.modelsForProvider(activeProvider)
+    val suggestedModels = remember(activeProvider, discoveredGeminiModels) {
+        if (activeProvider == AiProviderType.GEMINI && discoveredGeminiModels.isNotEmpty()) {
+            (discoveredGeminiModels + HumeraModelConfig.modelsForProvider(activeProvider)).distinct()
+        } else {
+            HumeraModelConfig.modelsForProvider(activeProvider)
+        }
+    }
 
     var newKeyLabel by remember { mutableStateOf("") }
     var newKeySecret by remember { mutableStateOf("") }

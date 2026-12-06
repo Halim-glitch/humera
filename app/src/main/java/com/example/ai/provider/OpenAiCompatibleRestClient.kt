@@ -6,11 +6,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -20,10 +24,12 @@ import java.io.InputStreamReader
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
- * Provider client for Groq, OpenAI-compatible REST endpoints, and future secure Backend Proxies.
- * Validates all custom base URLs through [UrlSecurityValidator] before any outbound HTTPS request.
+ * Provider client for Groq, OpenAI-compatible REST endpoints, and secure HTTPS Backend Proxies.
+ * Validates all custom base URLs through [UrlSecurityValidator] and cancels OkHttp calls on coroutine cancel.
  */
 class OpenAiCompatibleRestClient(
     override val providerType: AiProviderType,
@@ -39,7 +45,13 @@ class OpenAiCompatibleRestClient(
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
-        internal fun parseNonStreamingCompletion(body: String): Pair<String, TokenUsage> {
+        internal data class ParsedOpenAiBody(
+            val text: String,
+            val usage: TokenUsage,
+            val actualModelVersion: String?
+        )
+
+        internal fun parseNonStreamingCompletionFull(body: String): ParsedOpenAiBody {
             val root = try {
                 JSONObject(body)
             } catch (e: Exception) {
@@ -58,7 +70,13 @@ class OpenAiCompatibleRestClient(
                 val t = usageObj.optInt("total_tokens", p + c)
                 TokenUsage(p, c, t)
             } else TokenUsage()
-            return content to usage
+            val serverModel = root.optString("model", "").trim().ifBlank { null }
+            return ParsedOpenAiBody(content, usage, serverModel)
+        }
+
+        internal fun parseNonStreamingCompletion(body: String): Pair<String, TokenUsage> {
+            val parsed = parseNonStreamingCompletionFull(body)
+            return parsed.text to parsed.usage
         }
 
         internal fun mapHttpError(provider: AiProviderType, code: Int, rawBody: String): AiProviderException {
@@ -69,9 +87,13 @@ class OpenAiCompatibleRestClient(
             }
             val lower = msg.lowercase()
             val kind = when {
-                code == 401 || code == 403 -> AiErrorKind.INVALID_API_KEY
+                code == 401 -> AiErrorKind.INVALID_API_KEY
+                code == 403 && ("api key" in lower || "invalid" in lower) -> AiErrorKind.INVALID_API_KEY
+                code == 403 -> AiErrorKind.PERMISSION_RESTRICTED
+                code == 404 -> AiErrorKind.MODEL_NOT_FOUND
                 code == 429 && ("quota" in lower || "billing" in lower || "insufficient" in lower) -> AiErrorKind.QUOTA_EXCEEDED
                 code == 429 -> AiErrorKind.RATE_LIMITED
+                code == 503 -> AiErrorKind.MODEL_UNAVAILABLE
                 code == 408 || code == 504 -> AiErrorKind.TIMEOUT
                 code in 500..599 -> AiErrorKind.SERVER_ERROR
                 else -> AiErrorKind.BAD_REQUEST
@@ -116,24 +138,28 @@ class OpenAiCompatibleRestClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         executeCallSafe(httpReq) { response ->
             val stream = response.body?.byteStream()
-                ?: throw AiProviderException(AiErrorKind.MALFORMED_RESPONSE, response.code, "Empty response stream.")
+                ?: throw AiProviderException(AiErrorKind.MALFORMED_RESPONSE, response.code, "Empty stream response.")
             val fullBuffer = StringBuilder()
             var usage = TokenUsage()
+            var serverModel: String? = null
 
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     currentCoroutineContext().ensureActive()
                     val trimmed = line?.trim().orEmpty()
-                    if (!trimmed.startsWith("data:")) continue
+                    if (trimmed.isEmpty() || trimmed.startsWith(":") || !trimmed.startsWith("data:")) continue
                     val data = trimmed.removePrefix("data:").trim()
                     if (data.isEmpty() || data == "[DONE]") continue
                     try {
                         val obj = JSONObject(data)
-                        val delta = obj.optJSONArray("choices")
-                            ?.optJSONObject(0)
+                        val m = obj.optString("model", "").trim()
+                        if (m.isNotEmpty()) serverModel = m
+                        val choices = obj.optJSONArray("choices")
+                        val delta = choices?.optJSONObject(0)
                             ?.optJSONObject("delta")
                             ?.optString("content", "")
                             .orEmpty()
@@ -158,7 +184,14 @@ class OpenAiCompatibleRestClient(
             if (finalText.isEmpty()) {
                 throw AiProviderException(AiErrorKind.MALFORMED_RESPONSE, message = "${providerType.displayName} returned empty text.")
             }
-            AiCompletionResult(finalText, model, providerType, usage)
+            AiCompletionResult(
+                text = finalText,
+                modelUsed = model,
+                provider = providerType,
+                tokenUsage = usage,
+                actualModelVersion = serverModel,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            )
         }
     }
 
@@ -188,12 +221,20 @@ class OpenAiCompatibleRestClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         executeCallSafe(httpReq) { response ->
             val body = response.body?.string().orEmpty()
-            val (content, usage) = parseNonStreamingCompletion(body)
-            val cleaned = content
+            val parsed = parseNonStreamingCompletionFull(body)
+            val cleaned = parsed.text
                 .removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            AiCompletionResult(cleaned, model, providerType, usage)
+            AiCompletionResult(
+                text = cleaned,
+                modelUsed = model,
+                provider = providerType,
+                tokenUsage = parsed.usage,
+                actualModelVersion = parsed.actualModelVersion,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            )
         }
     }
 
@@ -239,12 +280,18 @@ class OpenAiCompatibleRestClient(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = System.currentTimeMillis()
         executeCallSafe(httpReq) { response ->
             val body = response.body?.string().orEmpty()
-            val (content, usage) = parseNonStreamingCompletion(body)
-            val cleaned = content
-                .removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            AiCompletionResult(cleaned, model, providerType, usage)
+            val parsed = parseNonStreamingCompletionFull(body)
+            AiCompletionResult(
+                text = parsed.text,
+                modelUsed = model,
+                provider = providerType,
+                tokenUsage = parsed.usage,
+                actualModelVersion = parsed.actualModelVersion,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            )
         }
     }
 
@@ -254,51 +301,77 @@ class OpenAiCompatibleRestClient(
     ): KeyValidationResult = withContext(Dispatchers.IO) {
         try {
             val baseUrl = resolveBaseUrl(customBaseUrl)
-            val httpReq = Request.Builder()
+            val req = Request.Builder()
                 .url("$baseUrl/models")
                 .addHeader("Authorization", "Bearer $apiKey")
                 .get()
                 .build()
-            httpClient.newCall(httpReq).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (response.isSuccessful) {
-                    KeyValidationResult(true, "Verified with ${providerType.displayName}.", response.code)
-                } else {
-                    val err = mapHttpError(providerType, response.code, body)
-                    KeyValidationResult(false, err.message, response.code)
-                }
+            executeCallSafe(req) { response ->
+                KeyValidationResult(true, "${providerType.displayName} key verified.", response.code)
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: AiProviderException) {
+            KeyValidationResult(false, e.message, e.httpCode)
         } catch (e: Exception) {
-            KeyValidationResult(false, e.localizedMessage ?: "Network error while validating key.")
+            KeyValidationResult(false, "Validation failed: ${e.localizedMessage ?: "Network error"}")
         }
     }
 
     private suspend fun <T> executeCallSafe(
         request: Request,
-        onSuccess: suspend (okhttp3.Response) -> T
+        onSuccess: suspend (Response) -> T
     ): T {
         val call = httpClient.newCall(request)
-        try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) {
-                    val body = response.body?.string().orEmpty()
-                    throw mapHttpError(providerType, response.code, body)
-                }
-                return onSuccess(response)
-            }
+        val response = try {
+            awaitResponseCancellable(call)
         } catch (e: CancellationException) {
-            call.cancel()
-            throw e
-        } catch (e: AiProviderException) {
             throw e
         } catch (e: SocketTimeoutException) {
             throw AiProviderException(AiErrorKind.TIMEOUT, message = "${providerType.displayName} request timed out.", cause = e)
         } catch (e: UnknownHostException) {
-            throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "No internet connection.", cause = e)
+            throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "No internet connection to ${providerType.displayName}.", cause = e)
         } catch (e: IOException) {
-            throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "Network I/O error: ${e.localizedMessage}", cause = e)
+            currentCoroutineContext().ensureActive()
+            throw AiProviderException(AiErrorKind.NETWORK_UNAVAILABLE, message = "Network error: ${e.localizedMessage}", cause = e)
+        }
+
+        return response.use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = try {
+                    resp.body?.string().orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                throw mapHttpError(providerType, resp.code, errBody)
+            }
+            onSuccess(resp)
         }
     }
+
+    private suspend fun awaitResponseCancellable(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        try {
+                            response.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            })
+        }
 }

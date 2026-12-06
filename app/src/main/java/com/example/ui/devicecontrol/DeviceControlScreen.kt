@@ -401,6 +401,9 @@ fun DeviceControlScreen(
     aliasDialogApp?.let { targetApp ->
         AlertDialog(
             onDismissRequest = { aliasDialogApp = null },
+            containerColor = DeepGlassSurface,
+            titleContentColor = StarlightWhite,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             title = { Text("Voice Alias for ${targetApp.appName}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -413,6 +416,12 @@ fun DeviceControlScreen(
                         onValueChange = { aliasDraft = it },
                         singleLine = true,
                         placeholder = { Text("e.g. music, chat, browser") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = GlassBorderSubtle,
+                            focusedTextColor = StarlightWhite,
+                            unfocusedTextColor = StarlightWhite
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }

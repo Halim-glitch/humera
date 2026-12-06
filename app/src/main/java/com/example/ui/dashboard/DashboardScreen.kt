@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,6 +93,7 @@ fun DashboardScreen(
     isScreenProjectionActive: Boolean,
     isWakeStandbyActive: Boolean = false,
     healthyKeyCount: Int = 0,
+    activeModelLabel: String = "",
     recentMessages: List<ConversationMessageEntity>,
     taskState: TaskExecutionState,
     onTapCore: () -> Unit,
@@ -103,9 +106,10 @@ fun DashboardScreen(
     onOpenSettings: () -> Unit,
     onOpenConversations: () -> Unit
 ) {
-    var inputText by remember { mutableStateOf("") }
+    var inputText by rememberSaveable { mutableStateOf("") }
     val scrollState = rememberScrollState()
     val activeProvider = AiProviderType.fromId(settings.selectedProvider)
+    val effectiveModelBadge = activeModelLabel.ifBlank { settings.selectedModel }
 
     val quickCommands = remember {
         listOf(
@@ -125,6 +129,7 @@ fun DashboardScreen(
                     colors = listOf(ObsidianVoid, AbyssalNavy, ObsidianVoid)
                 )
             )
+            .imePadding()
     ) {
         // TOP HUD HEADER
         Row(
@@ -134,7 +139,7 @@ fun DashboardScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
@@ -167,7 +172,7 @@ fun DashboardScreen(
                         }
                     )
                     StatusPillBadge(
-                        label = "${activeProvider.displayName.uppercase()} • ${settings.selectedModel}",
+                        label = "${activeProvider.displayName.uppercase()} • $effectiveModelBadge",
                         dotColor = if (healthyKeyCount > 0) SolarGold else AmberWarning
                     )
                     StatusPillBadge(

@@ -43,13 +43,13 @@ class ApiKeyManager(
         label: String,
         rawKey: String,
         customBaseUrl: String = ""
-    ): Long {
+    ): Long = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val cleanKey = rawKey.trim()
         require(cleanKey.length >= 10) { "API key appears too short. Please paste a complete valid key." }
         val cleanLabel = label.trim().ifBlank { "${provider.displayName} Key" }
         val encrypted = cipher.encrypt(cleanKey)
         val masked = AndroidKeyStoreCipher.maskApiKey(cleanKey)
-        return apiKeyDao.insertKey(
+        apiKeyDao.insertKey(
             ApiKeyEntity(
                 provider = provider.id,
                 label = cleanLabel,
@@ -79,30 +79,32 @@ class ApiKeyManager(
             id = id,
             valid = valid,
             validatedAt = clockMs(),
-            note = if (valid) "" else message.take(180)
+            note = if (valid) "" else sanitizeErrorMessage(message)
         )
     }
 
-    suspend fun decryptKeyById(id: Long): ResolvedApiKey? {
-        val entity = apiKeyDao.getKeyById(id) ?: return null
-        return decryptEntity(entity)
-    }
+    suspend fun decryptKeyById(id: Long): ResolvedApiKey? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val entity = apiKeyDao.getKeyById(id) ?: return@withContext null
+            decryptEntity(entity)
+        }
 
     /**
      * Returns all currently eligible (enabled, not quota-exhausted, not in active cooldown) keys
-     * ordered least-recently-used first for fair multi-key rotation.
+     * ordered least-recently-used first for fair multi-key rotation. Decryption runs off main thread.
      */
-    suspend fun getEligibleKeysForRotation(provider: AiProviderType): List<ResolvedApiKey> {
-        val now = clockMs()
-        val all = apiKeyDao.getKeysByProvider(provider.id)
-        val eligible = all.filter { key ->
-            if (!key.isEnabled) return@filter false
-            if (key.isQuotaExhausted && now < key.cooldownUntilMs) return@filter false
-            if (key.cooldownUntilMs > now) return@filter false
-            true
+    suspend fun getEligibleKeysForRotation(provider: AiProviderType): List<ResolvedApiKey> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val now = clockMs()
+            val all = apiKeyDao.getKeysByProvider(provider.id)
+            val eligible = all.filter { key ->
+                if (!key.isEnabled) return@filter false
+                if (key.isQuotaExhausted && now < key.cooldownUntilMs) return@filter false
+                if (key.cooldownUntilMs > now) return@filter false
+                true
+            }
+            eligible.mapNotNull { decryptEntity(it) }
         }
-        return eligible.mapNotNull { decryptEntity(it) }
-    }
 
     suspend fun countAllKeys(provider: AiProviderType): Int {
         return apiKeyDao.getKeysByProvider(provider.id).size
@@ -136,7 +138,8 @@ class ApiKeyManager(
     suspend fun recordFailure(
         keyId: Long,
         errorKind: AiErrorKind,
-        message: String
+        message: String,
+        customCooldownMs: Long? = null
     ) {
         val entity = apiKeyDao.getKeyById(keyId) ?: return
         val now = clockMs()
@@ -149,15 +152,16 @@ class ApiKeyManager(
                     id = keyId,
                     consecutiveErrors = nextErrors,
                     quotaExhausted = true,
-                    cooldownUntilMs = now + QUOTA_COOLDOWN_MS,
+                    cooldownUntilMs = now + (customCooldownMs ?: QUOTA_COOLDOWN_MS),
                     keepEnabled = true,
                     errorMessage = "Quota reached: $safeMsg",
                     usedAt = now
                 )
             }
             AiErrorKind.RATE_LIMITED -> {
+                val base = customCooldownMs ?: RATE_LIMIT_BASE_COOLDOWN_MS
                 val multiplier = 1 shl (nextErrors - 1).coerceIn(0, 3)
-                val cooldown = (RATE_LIMIT_BASE_COOLDOWN_MS * multiplier).coerceAtMost(5 * 60 * 1000L)
+                val cooldown = (base * multiplier).coerceAtMost(5 * 60 * 1000L)
                 apiKeyDao.recordFailure(
                     id = keyId,
                     consecutiveErrors = nextErrors,
@@ -169,7 +173,7 @@ class ApiKeyManager(
                 )
             }
             AiErrorKind.INVALID_API_KEY -> {
-                // Disable invalid keys automatically so they are not repeatedly sent
+                // Disable strictly invalid keys automatically so they are not repeatedly sent
                 apiKeyDao.recordFailure(
                     id = keyId,
                     consecutiveErrors = nextErrors,
@@ -180,7 +184,7 @@ class ApiKeyManager(
                     usedAt = now
                 )
             }
-            AiErrorKind.SERVER_ERROR, AiErrorKind.TIMEOUT -> {
+            AiErrorKind.SERVER_ERROR, AiErrorKind.MODEL_UNAVAILABLE, AiErrorKind.TIMEOUT -> {
                 apiKeyDao.recordFailure(
                     id = keyId,
                     consecutiveErrors = nextErrors,
@@ -191,6 +195,8 @@ class ApiKeyManager(
                     usedAt = now
                 )
             }
+            // Never disable or penalize a valid key for model-specific 404/400/permission errors
+            AiErrorKind.MODEL_NOT_FOUND, AiErrorKind.UNSUPPORTED_OPERATION, AiErrorKind.PERMISSION_RESTRICTED, AiErrorKind.BAD_REQUEST -> Unit
             else -> {
                 apiKeyDao.recordFailure(
                     id = keyId,

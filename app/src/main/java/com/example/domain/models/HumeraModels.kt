@@ -139,6 +139,13 @@ data class HumeraSettings(
     val customSystemPrompt: String = "",
     val memoryEnabled: Boolean = true,
 
+    // Gemini Dynamic Model Discovery & Automatic Failover Settings
+    val autoModelSwitchEnabled: Boolean = true,
+    val maxFallbackAttempts: Int = 8,
+    val preferredModelPriority: String = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen,gemini-2.5-flash,gemini-2.5-flash-lite",
+    val modelCacheTtlMinutes: Int = 30,
+    val rateLimitCooldownSeconds: Int = 30,
+
     // Voice & Offline Wake-Word Settings
     val wakePhrase: String = "Hey Humera",
     val wakeSensitivity: Float = 0.7f,

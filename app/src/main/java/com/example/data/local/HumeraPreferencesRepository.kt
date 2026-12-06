@@ -30,6 +30,11 @@ class HumeraPreferencesRepository(private val context: Context) {
         val PERSONALITY_PRESET = stringPreferencesKey("personality_preset")
         val CUSTOM_SYSTEM_PROMPT = stringPreferencesKey("custom_system_prompt")
         val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
+        val AUTO_MODEL_SWITCH = booleanPreferencesKey("auto_model_switch")
+        val MAX_FALLBACK_ATTEMPTS = intPreferencesKey("max_fallback_attempts")
+        val PREFERRED_MODEL_PRIORITY = stringPreferencesKey("preferred_model_priority")
+        val MODEL_CACHE_TTL_MINUTES = intPreferencesKey("model_cache_ttl_minutes")
+        val RATE_LIMIT_COOLDOWN_SECONDS = intPreferencesKey("rate_limit_cooldown_seconds")
 
         val WAKE_PHRASE = stringPreferencesKey("wake_phrase")
         val WAKE_SENSITIVITY = floatPreferencesKey("wake_sensitivity")
@@ -83,6 +88,12 @@ class HumeraPreferencesRepository(private val context: Context) {
             personalityPreset = prefs[Keys.PERSONALITY_PRESET] ?: "Jarvis Precision",
             customSystemPrompt = prefs[Keys.CUSTOM_SYSTEM_PROMPT] ?: "",
             memoryEnabled = prefs[Keys.MEMORY_ENABLED] ?: true,
+            autoModelSwitchEnabled = prefs[Keys.AUTO_MODEL_SWITCH] ?: true,
+            maxFallbackAttempts = (prefs[Keys.MAX_FALLBACK_ATTEMPTS] ?: 8).coerceIn(1, 16),
+            preferredModelPriority = prefs[Keys.PREFERRED_MODEL_PRIORITY]
+                ?: "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen,gemini-2.5-flash,gemini-2.5-flash-lite",
+            modelCacheTtlMinutes = (prefs[Keys.MODEL_CACHE_TTL_MINUTES] ?: 30).coerceIn(5, 180),
+            rateLimitCooldownSeconds = (prefs[Keys.RATE_LIMIT_COOLDOWN_SECONDS] ?: 30).coerceIn(10, 180),
             wakePhrase = prefs[Keys.WAKE_PHRASE] ?: "Hey Humera",
             wakeSensitivity = prefs[Keys.WAKE_SENSITIVITY] ?: 0.7f,
             assistantLanguage = prefs[Keys.ASSISTANT_LANGUAGE] ?: "Auto",
@@ -143,6 +154,11 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.PERSONALITY_PRESET] = updated.personalityPreset
             prefs[Keys.CUSTOM_SYSTEM_PROMPT] = updated.customSystemPrompt
             prefs[Keys.MEMORY_ENABLED] = updated.memoryEnabled
+            prefs[Keys.AUTO_MODEL_SWITCH] = updated.autoModelSwitchEnabled
+            prefs[Keys.MAX_FALLBACK_ATTEMPTS] = updated.maxFallbackAttempts.coerceIn(1, 16)
+            prefs[Keys.PREFERRED_MODEL_PRIORITY] = updated.preferredModelPriority
+            prefs[Keys.MODEL_CACHE_TTL_MINUTES] = updated.modelCacheTtlMinutes.coerceIn(5, 180)
+            prefs[Keys.RATE_LIMIT_COOLDOWN_SECONDS] = updated.rateLimitCooldownSeconds.coerceIn(10, 180)
             prefs[Keys.WAKE_PHRASE] = updated.wakePhrase
             prefs[Keys.WAKE_SENSITIVITY] = updated.wakeSensitivity
             prefs[Keys.ASSISTANT_LANGUAGE] = updated.assistantLanguage

@@ -16,6 +16,10 @@ enum class AiProviderType(
         defaultBaseUrl = "https://generativelanguage.googleapis.com",
         defaultModel = "gemini-2.5-flash",
         suggestedModels = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-4-hydrogen",
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
             "gemini-2.5-pro",
@@ -51,24 +55,37 @@ enum class AiProviderType(
     }
 }
 
+enum class GeminiOperationType(val requiredMethod: String) {
+    GENERATE_CONTENT("generateContent"),
+    STREAM_GENERATE_CONTENT("streamGenerateContent"),
+    VISION_GENERATE_CONTENT("generateContent")
+}
+
 enum class AiErrorKind {
     INVALID_API_KEY,
     QUOTA_EXCEEDED,
     RATE_LIMITED,
+    MODEL_NOT_FOUND,
+    UNSUPPORTED_OPERATION,
+    MODEL_UNAVAILABLE,
+    PERMISSION_RESTRICTED,
     NETWORK_UNAVAILABLE,
     TIMEOUT,
     BAD_REQUEST,
     SERVER_ERROR,
     MALFORMED_RESPONSE,
-    NO_ACTIVE_KEYS,
-    UNSUPPORTED_OPERATION
+    NO_ACTIVE_KEYS
 }
 
 class AiProviderException(
     val kind: AiErrorKind,
     val httpCode: Int? = null,
     override val message: String,
-    override val cause: Throwable? = null
+    override val cause: Throwable? = null,
+    val apiStatus: String? = null,
+    val errorDetails: String? = null,
+    val isProjectLevelQuota: Boolean = false,
+    val retryAfterMs: Long? = null
 ) : Exception(message, cause)
 
 data class TokenUsage(
@@ -112,18 +129,76 @@ data class AiVisionRequest(
     val customBaseUrl: String? = null
 )
 
+data class GeminiResponseMetadata(
+    val requestedModelId: String = "",
+    val actualModelVersion: String? = null,
+    val provider: AiProviderType = AiProviderType.GEMINI,
+    val apiKeyLabel: String = "",
+    val fallbackReason: String? = null,
+    val attemptsCount: Int = 1,
+    val latencyMs: Long = 0L,
+    val tokenUsage: TokenUsage = TokenUsage(),
+    val succeeded: Boolean = true,
+    val timestampMs: Long = System.currentTimeMillis()
+) {
+    val displayActualModelVersion: String
+        get() = actualModelVersion?.trim().takeUnless { it.isNullOrBlank() }
+            ?: "Actual model version unavailable"
+}
+
+enum class FailoverStage {
+    CONNECTING,
+    CHECKING_MODEL,
+    MODEL_AVAILABLE,
+    TRYING_PRIMARY,
+    SWITCHING_MODEL,
+    SWITCHING_KEY,
+    GENERATING,
+    COMPLETED,
+    FAILED
+}
+
+data class FailoverStatusUpdate(
+    val stage: FailoverStage,
+    val message: String,
+    val candidateModelId: String = "",
+    val keyLabel: String = "",
+    val attemptNumber: Int = 1,
+    val totalCandidates: Int = 1
+)
+
 data class AiCompletionResult(
     val text: String,
     val modelUsed: String,
     val provider: AiProviderType,
     val tokenUsage: TokenUsage = TokenUsage(),
-    val keyLabelUsed: String = ""
-)
+    val keyLabelUsed: String = "",
+    val actualModelVersion: String? = null,
+    val latencyMs: Long = 0L,
+    val fallbackReason: String? = null,
+    val attemptsCount: Int = 1,
+    val metadata: GeminiResponseMetadata = GeminiResponseMetadata(
+        requestedModelId = modelUsed,
+        actualModelVersion = actualModelVersion,
+        provider = provider,
+        apiKeyLabel = keyLabelUsed,
+        fallbackReason = fallbackReason,
+        attemptsCount = attemptsCount,
+        latencyMs = latencyMs,
+        tokenUsage = tokenUsage,
+        succeeded = true
+    )
+) {
+    val displayModelVersion: String
+        get() = actualModelVersion?.trim().takeUnless { it.isNullOrBlank() }
+            ?: "Actual model version unavailable"
+}
 
 data class KeyValidationResult(
     val isValid: Boolean,
     val message: String,
-    val httpCode: Int? = null
+    val httpCode: Int? = null,
+    val discoveredModelCount: Int = 0
 )
 
 interface AiProviderClient {

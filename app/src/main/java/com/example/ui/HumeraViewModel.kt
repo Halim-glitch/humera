@@ -9,12 +9,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.accessibility.controller.AccessibilityController
 import com.example.accessibility.service.HumeraAccessibilityService
+import com.example.ai.gemini.GeminiCatalogueSnapshot
+import com.example.ai.gemini.GeminiRuntimeTelemetry
 import com.example.ai.gemini.HumeraAiEngine
 import com.example.ai.gemini.MalformedAiPlanException
 import com.example.ai.keymanager.ApiKeyManager
 import com.example.ai.provider.AiErrorKind
 import com.example.ai.provider.AiProviderException
 import com.example.ai.provider.AiProviderType
+import com.example.ai.provider.FailoverStatusUpdate
 import com.example.automation.orchestrator.TaskOrchestrator
 import com.example.automation.planner.OfflineCommandRouter
 import com.example.core.database.ApiKeyEntity
@@ -129,6 +132,21 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _exportedDataJson = MutableStateFlow<String?>(null)
     val exportedDataJson: StateFlow<String?> = _exportedDataJson.asStateFlow()
+
+    private val _liveFailoverStatus = MutableStateFlow<FailoverStatusUpdate?>(null)
+    val liveFailoverStatus: StateFlow<FailoverStatusUpdate?> = _liveFailoverStatus.asStateFlow()
+
+    private val _modelTestBanner = MutableStateFlow<String?>(null)
+    val modelTestBanner: StateFlow<String?> = _modelTestBanner.asStateFlow()
+
+    private val _isTestingModel = MutableStateFlow(false)
+    val isTestingModel: StateFlow<Boolean> = _isTestingModel.asStateFlow()
+
+    private val _lastFailedPrompt = MutableStateFlow<String?>(null)
+    val lastFailedPrompt: StateFlow<String?> = _lastFailedPrompt.asStateFlow()
+
+    val geminiCatalogue: StateFlow<GeminiCatalogueSnapshot> = aiEngine.geminiCatalogue
+    val geminiTelemetry: StateFlow<GeminiRuntimeTelemetry> = aiEngine.geminiTelemetry
 
     val settings: StateFlow<HumeraSettings> = preferencesRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HumeraSettings())
@@ -285,6 +303,8 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteApiKey(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             apiKeyManager.deleteKey(id)
+            aiEngine.modelRegistry.invalidateKeyCache(id)
+            aiEngine.healthManager.resetKeyHealth(id)
             _keyValidationBanner.value = "API key removed from local vault."
         }
     }
@@ -292,12 +312,18 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     fun setApiKeyEnabled(id: Long, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             apiKeyManager.setKeyEnabled(id, enabled)
+            if (enabled) {
+                aiEngine.refreshGeminiModels(forceRefresh = true)
+            } else {
+                aiEngine.modelRegistry.invalidateKeyCache(id)
+            }
         }
     }
 
     fun resetApiKeyHealth(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             apiKeyManager.resetKeyHealth(id)
+            aiEngine.healthManager.resetKeyHealth(id)
             _keyValidationBanner.value = "Key cooldown and quota flag reset."
         }
     }
@@ -320,6 +346,57 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 _validatingKeyId.value = null
             }
+        }
+    }
+
+    // ==================== GEMINI MODEL DISCOVERY, HEALTH & DIAGNOSTICS ====================
+
+    fun refreshGeminiModels(forceRefresh: Boolean = true) {
+        viewModelScope.launch {
+            _modelTestBanner.value = "Refreshing live Gemini models from Google API..."
+            try {
+                val (_, message) = withContext(Dispatchers.IO) {
+                    aiEngine.refreshGeminiModels(forceRefresh = forceRefresh)
+                }
+                _modelTestBanner.value = message
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _modelTestBanner.value = "Model refresh failed: ${e.localizedMessage ?: "Network error"}"
+            }
+        }
+    }
+
+    fun testSelectedGeminiModel(modelId: String = settings.value.selectedModel) {
+        if (_isTestingModel.value) return
+        viewModelScope.launch {
+            _isTestingModel.value = true
+            _modelTestBanner.value = "Testing model \"$modelId\" over HTTPS..."
+            try {
+                val (_, msg) = withContext(Dispatchers.IO) {
+                    aiEngine.testGeminiModel(modelId, settings.value)
+                }
+                _modelTestBanner.value = msg
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _modelTestBanner.value = "Model test failed: ${e.localizedMessage ?: "Unexpected error"}"
+            } finally {
+                _isTestingModel.value = false
+            }
+        }
+    }
+
+    fun resetGeminiModelHealth() {
+        aiEngine.healthManager.resetAllHealth()
+        _modelTestBanner.value = "Cleared Gemini model cooldowns and error states."
+    }
+
+    fun retryLastFailedPrompt() {
+        val prompt = _lastFailedPrompt.value?.trim() ?: return
+        if (prompt.isNotEmpty()) {
+            _lastFailedPrompt.value = null
+            submitUserCommand(rawInput = prompt, speakReply = false)
         }
     }
 
@@ -367,6 +444,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         activeAiJob = null
         taskOrchestrator.cancelExecution()
         _streamingResponse.value = ""
+        _liveFailoverStatus.value = null
         _statusBanner.value = reason
         setAssistantState(AssistantState.IDLE)
     }
@@ -502,7 +580,9 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
         ttsEngine.interruptImmediately()
         activeAiJob?.cancel()
         _errorBanner.value = null
+        _lastFailedPrompt.value = null
         _streamingResponse.value = ""
+        _liveFailoverStatus.value = null
 
         val currentSettings = settings.value
         val online = deviceControl.refreshTelemetry().isOnline
@@ -520,7 +600,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             setAssistantState(AssistantState.CONNECTING)
-            _statusBanner.value = "Connecting to ${provider.displayName} (${currentSettings.selectedModel})..."
+            _statusBanner.value = "Connecting to ${provider.displayName}..."
 
             try {
                 val likelyAction = forceAutomationPlanner || looksLikeDeviceOrMultiAction(input)
@@ -530,8 +610,15 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                     val parsed = aiEngine.planCommand(
                         userPrompt = input,
                         settings = currentSettings,
-                        knownAppAliases = appAliases.value
+                        knownAppAliases = appAliases.value,
+                        onStatusUpdate = { update ->
+                            _liveFailoverStatus.value = update
+                            _statusBanner.value = update.message
+                        }
                     )
+
+                    val planModelLabel = parsed.actualModelVersion?.takeIf { it.isNotBlank() }
+                        ?: "Actual model version unavailable"
 
                     if (parsed.taskPlan.intent == "clarification_needed" || parsed.clarificationQuestion.isNotBlank()) {
                         val question = parsed.clarificationQuestion.ifBlank { parsed.assistantReply }
@@ -540,7 +627,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                                 role = "assistant",
                                 content = question,
                                 languageTag = parsed.detectedLanguage,
-                                taskSummary = "Clarification requested"
+                                taskSummary = "Clarification • $planModelLabel"
                             )
                         )
                         _statusBanner.value = "Awaiting clarification..."
@@ -558,7 +645,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                                 role = "assistant",
                                 content = replyText,
                                 languageTag = parsed.detectedLanguage,
-                                taskSummary = "${parsed.taskPlan.actions.size} actions planned"
+                                taskSummary = "${parsed.taskPlan.actions.size} actions • $planModelLabel"
                             )
                         )
                         setAssistantState(AssistantState.EXECUTING)
@@ -585,17 +672,18 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                             ConversationMessageEntity(
                                 role = "assistant",
                                 content = parsed.assistantReply,
-                                languageTag = parsed.detectedLanguage
+                                languageTag = parsed.detectedLanguage,
+                                taskSummary = planModelLabel
                             )
                         )
-                        _statusBanner.value = "Response ready."
+                        _statusBanner.value = "Successfully answered using: $planModelLabel"
                         setAssistantState(AssistantState.IDLE)
                         if (speakReply) speakIfAllowed(parsed.assistantReply, parsed.detectedLanguage)
                         return@launch
                     }
                 }
 
-                // Pure streaming conversation with multi-turn context + Room memory
+                // Pure streaming conversation with multi-turn context + Room memory + multi-model failover
                 val history = conversationDao.getRecentMessages(16).reversed()
                 val memoryItems = memoryDao.getAllMemories()
                 setAssistantState(AssistantState.THINKING)
@@ -606,17 +694,25 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                     memories = memoryItems,
                     onPartialResponse = { partial ->
                         _streamingResponse.value = partial
-                        _statusBanner.value = "Streaming from ${provider.displayName}..."
+                    },
+                    onResetPartial = {
+                        _streamingResponse.value = ""
+                    },
+                    onStatusUpdate = { update ->
+                        _liveFailoverStatus.value = update
+                        _statusBanner.value = update.message
                     }
                 )
                 _streamingResponse.value = ""
                 if (completion.text.isNotBlank()) {
                     val langTag = detectSimpleLanguageTag(completion.text)
-                    val tokenSummary = if (completion.tokenUsage.totalTokens > 0) {
-                        "${completion.modelUsed} • ${completion.tokenUsage.totalTokens} tokens"
-                    } else {
-                        completion.modelUsed
+                    val actualVersionText = completion.displayModelVersion
+                    val metaParts = buildList {
+                        add(actualVersionText)
+                        if (completion.latencyMs > 0L) add("${completion.latencyMs}ms")
+                        if (completion.tokenUsage.totalTokens > 0) add("${completion.tokenUsage.totalTokens} tok")
                     }
+                    val tokenSummary = metaParts.joinToString(" • ")
                     conversationDao.insertMessage(
                         ConversationMessageEntity(
                             role = "assistant",
@@ -625,30 +721,35 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
                             taskSummary = tokenSummary
                         )
                     )
-                    _statusBanner.value = "Ready • $tokenSummary"
+                    _statusBanner.value = "Successfully answered using: $actualVersionText"
                     setAssistantState(AssistantState.IDLE)
                     if (speakReply) speakIfAllowed(completion.text, langTag)
                 } else {
+                    _lastFailedPrompt.value = input
                     _errorBanner.value = "${provider.displayName} returned an empty response."
                     setAssistantState(AssistantState.ERROR)
                 }
             } catch (e: MalformedAiPlanException) {
                 Log.e(TAG, "Malformed AI plan", e)
                 _streamingResponse.value = ""
+                _lastFailedPrompt.value = input
                 _errorBanner.value = e.message ?: "AI returned an invalid command plan. Please rephrase."
                 _statusBanner.value = "Invalid task plan rejected."
                 setAssistantState(AssistantState.ERROR)
             } catch (e: AiProviderException) {
                 Log.e(TAG, "AI provider error (${e.kind})", e)
                 _streamingResponse.value = ""
+                _lastFailedPrompt.value = input
                 val friendly = when (e.kind) {
                     AiErrorKind.NO_ACTIVE_KEYS -> e.message
                     AiErrorKind.NETWORK_UNAVAILABLE ->
                         "Network unavailable. Try local commands (battery, flashlight, volume, open app) or check connectivity."
                     AiErrorKind.QUOTA_EXCEEDED ->
-                        "All active API keys reached quota limits. Add another key or wait for cooldown in Settings -> API Keys."
+                        "Quota reached across eligible models/keys. Wait for cooldown or add another API key in Settings -> AI Engine & Vault."
                     AiErrorKind.RATE_LIMITED ->
-                        "Provider rate limit hit across active keys. Humera applied cooldowns automatically."
+                        "Rate limit hit across active models/keys. Automatic cooldowns applied."
+                    AiErrorKind.MODEL_NOT_FOUND, AiErrorKind.MODEL_UNAVAILABLE ->
+                        e.message
                     else -> e.message
                 }
                 _errorBanner.value = friendly
@@ -657,7 +758,8 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI request timed out", e)
                 _streamingResponse.value = ""
-                _errorBanner.value = "Request timed out. Check your internet connection or try a faster model."
+                _lastFailedPrompt.value = input
+                _errorBanner.value = "Request timed out. Check your internet connection or refresh Gemini models."
                 _statusBanner.value = "Request timed out."
                 setAssistantState(AssistantState.ERROR)
             } catch (e: CancellationException) {
@@ -666,6 +768,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: Exception) {
                 Log.e(TAG, "AI request failed", e)
                 _streamingResponse.value = ""
+                _lastFailedPrompt.value = input
                 _errorBanner.value = e.localizedMessage ?: "AI request failed."
                 _statusBanner.value = "Attention needed."
                 setAssistantState(AssistantState.ERROR)
@@ -973,10 +1076,13 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
             automationLogDao.clearLogs()
             apiKeyDao.clearAll()
             tokenUsageDao.clearAll()
+            aiEngine.modelRegistry.clearAllCache()
+            aiEngine.healthManager.resetAllHealth()
             offlineWakeDetector.clearEnrolledTemplates()
             preferencesRepo.clearAllPreferences()
             _statusBanner.value = "All local data, keys, voice templates, and settings have been wiped."
             _keyValidationBanner.value = null
+            _modelTestBanner.value = null
             _wakeEnrollmentBanner.value = null
         }
     }

@@ -50,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.database.AutomationLogEntity
 import com.example.domain.models.ActionRisk
@@ -114,7 +115,10 @@ fun AutomationScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     StatusPillBadge(
                         label = if (isAccessibilityConnected) "ACCESSIBILITY ON" else "ACCESSIBILITY OFF",
                         dotColor = if (isAccessibilityConnected) HoloMint else AmberWarning,
@@ -342,7 +346,14 @@ private fun PlannedStepCard(step: PlannedAction) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(step.label, style = MaterialTheme.typography.titleMedium, color = StarlightWhite)
+                Text(
+                    text = step.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = StarlightWhite,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
                 Text(statusLabel, style = MaterialTheme.typography.labelSmall, color = statusColor)
             }
             Spacer(Modifier.height(3.dp))

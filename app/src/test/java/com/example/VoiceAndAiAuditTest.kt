@@ -151,10 +151,19 @@ class VoiceAndAiAuditTest {
     }
 
     @Test
-    fun modelConfig_resolvesCurrentGeminiAndGroqModelsAndRejectsRetiredIds() {
-        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-1.5-pro"))
-        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-3.5-flash-lite"))
-        assertEquals("gemini-2.5-pro", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-2.5-pro"))
+    fun modelConfig_acceptsModernGeminiPrefixesAndOnlyReplacesBlankOrRetiredV1Ids() {
+        // Must NOT reject modern Gemini prefixes such as gemini-3.5-*, gemini-3.8-*, gemini-4-hydrogen
+        assertEquals("gemini-3.8-flash", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-3.8-flash"))
+        assertEquals("gemini-3.5-flash-lite", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-3.5-flash-lite"))
+        assertEquals("gemini-3.1-flash-lite", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-3.1-flash-lite"))
+        assertEquals("gemini-4-hydrogen", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-4-hydrogen"))
+        assertEquals("gemini-2.5-pro", HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "models/gemini-2.5-pro"))
+
+        // Blank, malformed, or retired v1.0 models still fall back cleanly
+        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, ""))
+        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-1.0-pro"))
+        assertEquals(HumeraModelConfig.DEFAULT_GEMINI_MODEL, HumeraModelConfig.resolveModel(AiProviderType.GEMINI, "gemini-pro"))
+
         assertEquals("llama-3.3-70b-versatile", HumeraModelConfig.resolveModel(AiProviderType.GROQ, "llama-3.3-70b-versatile"))
         assertEquals(
             HumeraModelConfig.FALLBACK_GEMINI_MODEL,
@@ -163,7 +172,7 @@ class VoiceAndAiAuditTest {
     }
 
     @Test
-    fun geminiRestClient_buildsPayloadParsesTokensAndMapsHttpErrors() {
+    fun geminiRestClient_buildsPayloadParsesModelVersionTokensAndStructuredErrors() {
         val payload = GeminiRestClient.buildChatPayload(
             AiChatRequest(
                 model = "gemini-2.5-flash",
@@ -177,33 +186,56 @@ class VoiceAndAiAuditTest {
         assertEquals(3, payload.getJSONArray("contents").length())
         assertTrue(payload.has("systemInstruction"))
 
-        val sampleResp = """
+        val sampleRespWithVersion = """
             {
               "candidates": [{"content": {"parts": [{"text": "All systems nominal."}]}}],
-              "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 12, "totalTokenCount": 54}
+              "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 12, "totalTokenCount": 54},
+              "modelVersion": "gemini-2.5-flash-001"
             }
         """.trimIndent()
-        val (text, usage) = GeminiRestClient.parseGenerateResponse(sampleResp)
-        assertEquals("All systems nominal.", text)
-        assertEquals(54, usage.totalTokens)
+        val parsedWithVersion = GeminiRestClient.parseGenerateResponseFull(sampleRespWithVersion)
+        assertEquals("All systems nominal.", parsedWithVersion.text)
+        assertEquals(54, parsedWithVersion.usage.totalTokens)
+        assertEquals("gemini-2.5-flash-001", parsedWithVersion.actualModelVersion)
 
-        assertEquals(AiErrorKind.INVALID_API_KEY, GeminiRestClient.mapHttpError(401, """{"error":{"message":"API key invalid"}}""").kind)
-        assertEquals(AiErrorKind.QUOTA_EXCEEDED, GeminiRestClient.mapHttpError(429, """{"error":{"message":"Daily quota exhausted"}}""").kind)
-        assertEquals(AiErrorKind.RATE_LIMITED, GeminiRestClient.mapHttpError(429, """{"error":{"message":"Too many requests per minute"}}""").kind)
-        assertEquals(AiErrorKind.SERVER_ERROR, GeminiRestClient.mapHttpError(503, """{"error":{"message":"Unavailable"}}""").kind)
+        // Never fabricate modelVersion when omitted by server
+        val sampleRespNoVersion = """
+            {
+              "candidates": [{"content": {"parts": [{"text": "No version field."}]}}]
+            }
+        """.trimIndent()
+        val parsedNoVersion = GeminiRestClient.parseGenerateResponseFull(sampleRespNoVersion)
+        assertEquals(null, parsedNoVersion.actualModelVersion)
+
+        assertEquals(AiErrorKind.INVALID_API_KEY, GeminiRestClient.mapHttpError(401, """{"error":{"status":"UNAUTHENTICATED","message":"API key invalid"}}""").kind)
+        assertEquals(AiErrorKind.PERMISSION_RESTRICTED, GeminiRestClient.mapHttpError(403, """{"error":{"status":"PERMISSION_DENIED","message":"Model access denied in your region"}}""").kind)
+        assertEquals(AiErrorKind.INVALID_API_KEY, GeminiRestClient.mapHttpError(403, """{"error":{"status":"PERMISSION_DENIED","message":"API_KEY_INVALID: API key not valid"}}""").kind)
+        assertEquals(AiErrorKind.MODEL_NOT_FOUND, GeminiRestClient.mapHttpError(404, """{"error":{"status":"NOT_FOUND","message":"models/gemini-x is not found"}}""").kind)
+        assertEquals(AiErrorKind.UNSUPPORTED_OPERATION, GeminiRestClient.mapHttpError(400, """{"error":{"status":"INVALID_ARGUMENT","message":"Model does not support generateContent"}}""").kind)
+        assertEquals(AiErrorKind.BAD_REQUEST, GeminiRestClient.mapHttpError(400, """{"error":{"status":"INVALID_ARGUMENT","message":"Invalid temperature"}}""").kind)
+
+        val projectQuotaErr = GeminiRestClient.mapHttpError(429, """{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for quota metric generate_content_free_tier_requests per project"}}""")
+        assertEquals(AiErrorKind.QUOTA_EXCEEDED, projectQuotaErr.kind)
+        assertTrue(projectQuotaErr.isProjectLevelQuota)
+
+        assertEquals(AiErrorKind.RATE_LIMITED, GeminiRestClient.mapHttpError(429, """{"error":{"status":"RESOURCE_EXHAUSTED","message":"Too many requests per minute"}}""").kind)
+        assertEquals(AiErrorKind.MODEL_UNAVAILABLE, GeminiRestClient.mapHttpError(503, """{"error":{"status":"UNAVAILABLE","message":"Model overloaded"}}""").kind)
+        assertEquals(AiErrorKind.SERVER_ERROR, GeminiRestClient.mapHttpError(500, """{"error":{"status":"INTERNAL","message":"Internal error"}}""").kind)
     }
 
     @Test
     fun openAiCompatibleClient_parsesCompletionsAndEnforcesHttpsUrlValidation() {
         val body = """
             {
+              "model": "llama-3.3-70b-versatile",
               "choices": [{"message": {"content": "Ready to assist."}}],
               "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
             }
         """.trimIndent()
-        val (content, usage) = OpenAiCompatibleRestClient.parseNonStreamingCompletion(body)
-        assertEquals("Ready to assist.", content)
-        assertEquals(30, usage.totalTokens)
+        val parsed = OpenAiCompatibleRestClient.parseNonStreamingCompletionFull(body)
+        assertEquals("Ready to assist.", parsed.text)
+        assertEquals(30, parsed.usage.totalTokens)
+        assertEquals("llama-3.3-70b-versatile", parsed.actualModelVersion)
 
         assertEquals(
             AiErrorKind.QUOTA_EXCEEDED,

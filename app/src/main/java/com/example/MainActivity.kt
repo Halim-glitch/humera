@@ -18,12 +18,17 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,6 +72,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ai.provider.AiProviderType
 import com.example.service.HumeraForegroundService
 import com.example.ui.HumeraViewModel
 import com.example.ui.automation.AutomationScreen
@@ -151,6 +157,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HumeraRootApp(
     launchVoiceSignal: Boolean,
@@ -196,11 +203,28 @@ private fun HumeraRootApp(
     val isVisionAnalyzing by vm.isVisionAnalyzing.collectAsStateWithLifecycle()
     val latestVisionResult by vm.latestVisionResult.collectAsStateWithLifecycle()
     val visionError by vm.visionError.collectAsStateWithLifecycle()
+    val geminiCatalogue by vm.geminiCatalogue.collectAsStateWithLifecycle()
+    val geminiTelemetry by vm.geminiTelemetry.collectAsStateWithLifecycle()
+    val liveFailoverStatus by vm.liveFailoverStatus.collectAsStateWithLifecycle()
+    val modelTestBanner by vm.modelTestBanner.collectAsStateWithLifecycle()
+    val isTestingModel by vm.isTestingModel.collectAsStateWithLifecycle()
+    val lastFailedPrompt by vm.lastFailedPrompt.collectAsStateWithLifecycle()
 
     val nowMs = System.currentTimeMillis()
     val healthyKeyCount = apiKeys.count {
         it.provider.equals(settings.selectedProvider, ignoreCase = true) &&
             it.isEnabled && !it.isQuotaExhausted && it.cooldownUntilMs <= nowMs
+    }
+    val isImeVisible = WindowInsets.isImeVisible
+    val showBottomNav = !(currentTab == HumeraTab.CHAT && isImeVisible)
+
+    val activeModelDisplaySubtitle = remember(settings.selectedProvider, settings.selectedModel, geminiTelemetry) {
+        val provider = AiProviderType.fromId(settings.selectedProvider)
+        if (provider == AiProviderType.GEMINI && geminiTelemetry.lastSuccessfulModelId.isNotBlank()) {
+            "Active: ${geminiTelemetry.lastActualModelVersion}"
+        } else {
+            "${provider.displayName} • ${settings.selectedModel}"
+        }
     }
 
     // Runtime permission launchers
@@ -281,36 +305,38 @@ private fun HumeraRootApp(
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = ObsidianVoid,
-            contentWindowInsets = WindowInsets.safeDrawing,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             bottomBar = {
-                NavigationBar(
-                    containerColor = AbyssalNavy,
-                    tonalElevation = 0.dp,
-                    modifier = Modifier.border(1.dp, GlassBorderCyan.copy(alpha = 0.25f))
-                ) {
-                    HumeraTab.entries.forEach { tab ->
-                        val selected = currentTab == tab
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { currentTab = tab },
-                            icon = {
-                                Icon(
-                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                    contentDescription = tab.label
-                                )
-                            },
-                            label = {
-                                Text(tab.label, style = MaterialTheme.typography.labelSmall)
-                            },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = NeonCyan,
-                                selectedTextColor = NeonCyan,
-                                unselectedIconColor = MutedSlate,
-                                unselectedTextColor = MutedSlate,
-                                indicatorColor = NeonCyan.copy(alpha = 0.16f)
-                            ),
-                            modifier = Modifier.testTag("nav_tab_${tab.route}")
-                        )
+                if (showBottomNav) {
+                    NavigationBar(
+                        containerColor = AbyssalNavy,
+                        tonalElevation = 0.dp,
+                        modifier = Modifier.border(1.dp, GlassBorderCyan.copy(alpha = 0.25f))
+                    ) {
+                        HumeraTab.entries.forEach { tab ->
+                            val selected = currentTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { currentTab = tab },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = tab.label
+                                    )
+                                },
+                                label = {
+                                    Text(tab.label, style = MaterialTheme.typography.labelSmall)
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = NeonCyan,
+                                    selectedTextColor = NeonCyan,
+                                    unselectedIconColor = MutedSlate,
+                                    unselectedTextColor = MutedSlate,
+                                    indicatorColor = NeonCyan.copy(alpha = 0.16f)
+                                ),
+                                modifier = Modifier.testTag("nav_tab_${tab.route}")
+                            )
+                        }
                     }
                 }
             }
@@ -319,6 +345,7 @@ private fun HumeraRootApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 when (currentTab) {
                     HumeraTab.HOME -> DashboardScreen(
@@ -334,6 +361,13 @@ private fun HumeraRootApp(
                         isScreenProjectionActive = isScreenProjectionActive,
                         isWakeStandbyActive = isWakeStandbyActive,
                         healthyKeyCount = healthyKeyCount,
+                        activeModelLabel = if (geminiTelemetry.lastSuccessfulModelId.isNotBlank() &&
+                            settings.selectedProvider.equals(AiProviderType.GEMINI.id, ignoreCase = true)
+                        ) {
+                            geminiTelemetry.lastActualModelVersion
+                        } else {
+                            settings.selectedModel
+                        },
                         recentMessages = messages,
                         taskState = taskState,
                         onTapCore = { triggerMicWithPermissionCheck() },
@@ -351,10 +385,17 @@ private fun HumeraRootApp(
                         messages = messages,
                         streamingResponse = streamingResponse,
                         assistantState = assistantState,
+                        liveFailoverStatus = liveFailoverStatus,
+                        activeModelSubtitle = activeModelDisplaySubtitle,
+                        errorBanner = errorBanner,
+                        canRetryLastPrompt = !lastFailedPrompt.isNullOrBlank(),
+                        isBottomBarVisible = showBottomNav,
                         onSendMessage = { vm.submitUserCommand(it, speakReply = true) },
                         onVoiceInput = { triggerMicWithPermissionCheck() },
-                        onStopSpeech = { vm.interruptAllActivity("Speech stopped.") },
-                        onClearHistory = { vm.clearAllConversations() }
+                        onStopSpeech = { vm.interruptAllActivity("Stopped.") },
+                        onClearHistory = { vm.clearAllConversations() },
+                        onRetryLastPrompt = { vm.retryLastFailedPrompt() },
+                        onDismissError = { vm.clearError() }
                     )
 
                     HumeraTab.TASKS -> AutomationScreen(
@@ -412,6 +453,10 @@ private fun HumeraRootApp(
                         isEnrollingWakeWord = isEnrollingWakeWord,
                         wakeEnrollmentBanner = wakeEnrollmentBanner,
                         exportedDataJson = exportedDataJson,
+                        geminiCatalogue = geminiCatalogue,
+                        geminiTelemetry = geminiTelemetry,
+                        isTestingModel = isTestingModel,
+                        modelTestBanner = modelTestBanner,
                         onUpdateSettings = { vm.updateSettings(it) },
                         onToggleFloatingBubble = { vm.setFloatingBubbleEnabled(it) },
                         onToggleVoiceActivation = { enabled ->
@@ -436,6 +481,9 @@ private fun HumeraRootApp(
                         onSetApiKeyEnabled = { id, enabled -> vm.setApiKeyEnabled(id, enabled) },
                         onValidateApiKey = { vm.validateApiKey(it) },
                         onResetApiKeyHealth = { vm.resetApiKeyHealth(it) },
+                        onRefreshGeminiModels = { vm.refreshGeminiModels(forceRefresh = true) },
+                        onTestGeminiModel = { vm.testSelectedGeminiModel(it) },
+                        onResetGeminiModelHealth = { vm.resetGeminiModelHealth() },
                         onPermissionAction = { permId ->
                             when (permId) {
                                 "microphone" -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
