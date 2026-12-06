@@ -24,15 +24,18 @@ import com.example.device.InstalledAppManager
 import com.example.domain.models.ActiveNotificationItem
 import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
+import com.example.domain.models.FusedScreenSnapshot
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.InstalledAppInfo
 import com.example.domain.models.MicOwner
+import com.example.domain.models.PendingUnlockTask
 import com.example.domain.models.PermissionStatusItem
 import com.example.domain.models.PermissionSummary
 import com.example.domain.models.ScreenAnalysisResult
 import com.example.domain.models.ScreenContext
 import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.TaskExecutionState
+import com.example.domain.models.UnlockResumeState
 import com.example.domain.models.VoiceLifecycleState
 import com.example.runtime.HumeraAssistantRuntime
 import com.example.voice.tts.InstalledTtsEngineInfo
@@ -121,8 +124,20 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val wakeNoiseFloorRms: StateFlow<Float> = runtime.wakeNoiseFloorRms
     val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = runtime.diagnosticLogs
     val taskExecutionState: StateFlow<TaskExecutionState> = runtime.taskExecutionState
+    val fusedScreenSnapshot: StateFlow<FusedScreenSnapshot?> = runtime.fusedScreenSnapshot
+    val pendingUnlockTask: StateFlow<PendingUnlockTask?> = runtime.pendingUnlockTask
+    val unlockResumeState: StateFlow<UnlockResumeState> = runtime.unlockResumeState
+    val isDeviceAdminLockActive: StateFlow<Boolean> = runtime.isDeviceAdminLockActive
 
     fun refreshPermissionsAndTelemetry() = runtime.refreshPermissionsAndTelemetry()
+    fun lockDeviceNow(): Pair<Boolean, String> = runtime.lockDeviceNow()
+    fun deactivateDeviceAdminLock(): Boolean = runtime.deactivateDeviceAdminLock()
+    fun requestUnlockAndOptionallyResume(postUnlockCommand: String? = null, speakReply: Boolean = true): Pair<Boolean, String> =
+        runtime.requestUnlockAndOptionallyResume(postUnlockCommand, speakReply)
+    fun onDeviceUnlockedByUser() = runtime.onDeviceUnlockedByUser()
+    fun onDeviceUnlockCancelledOrFailed(reason: String = "Unlock cancelled by user.") =
+        runtime.onDeviceUnlockCancelledOrFailed(reason)
+    fun cancelPendingUnlockTask() = runtime.cancelPendingUnlockTask()
     fun clearError() = runtime.clearError()
     fun openCameraVision() = runtime.openCameraVision()
     fun closeCameraVision() = runtime.closeCameraVision()

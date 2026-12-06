@@ -114,5 +114,20 @@
             </intent-filter>
         </service>
 
+        <!-- Optional User-Enabled Device Admin Receiver (strictly scoped to force-lock fallback) -->
+        <receiver
+            android:name=".device.HumeraDeviceAdminReceiver"
+            android:description="@string/device_admin_description"
+            android:exported="true"
+            android:label="@string/device_admin_label"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin_policies" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>

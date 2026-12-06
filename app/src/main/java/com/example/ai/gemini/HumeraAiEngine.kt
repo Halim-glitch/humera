@@ -25,6 +25,8 @@ import com.example.domain.models.HumeraSettings
 import com.example.domain.models.PlannedAction
 import com.example.domain.models.ScreenAnalysisResult
 import com.example.domain.models.TaskPlan
+import com.example.domain.models.UiElementRole
+import com.example.domain.models.VisualUiElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -136,21 +138,39 @@ object AiFailoverRunner {
  */
 object TaskPlanValidator {
     val ALLOWED_ACTION_TYPES: Set<String> = setOf(
-        "open_app", "search_installed_apps", "search_web", "set_volume", "set_brightness",
-        "toggle_flashlight", "open_camera", "open_wifi_settings", "open_bluetooth_settings",
-        "open_display_settings", "open_sound_settings", "open_location_settings",
-        "open_app_settings", "open_notification_settings",
-        "scroll_down", "scroll_up", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
-        "press_back", "go_home", "open_recents", "open_notifications", "open_quick_settings",
-        "click_element", "long_press_element", "type_text", "inspect_screen_elements",
+        // App navigation & discovery
+        "open_app", "close_or_exit_app", "switch_app", "find_app", "search_installed_apps", "search_web",
+        // Device & settings controls
+        "set_volume", "set_brightness", "toggle_flashlight", "open_camera",
+        "open_wifi_settings", "open_bluetooth_settings", "open_display_settings",
+        "open_sound_settings", "open_location_settings", "open_app_settings",
+        "open_notification_settings", "navigate_to_settings",
+        // Lock & supported unlock-resume
+        "lock_screen", "unlock_and_resume",
+        // Gestures & navigation
+        "scroll_down", "scroll_up", "scroll_forward", "scroll_backward",
+        "swipe", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
+        "press_back", "back", "go_home", "home", "open_recents", "recents",
+        "open_notifications", "open_quick_settings",
+        // Element interaction & text automation
+        "click_element", "long_press_element", "long_click_element",
+        "type_text", "set_text", "clear_text", "copy_text", "paste_text",
+        "select_text", "focus_element", "press_enter", "send_chat_message",
+        // Screen vision, verification & synchronization
+        "inspect_screen_elements", "read_screen", "analyze_screen", "take_screenshot",
+        "verify_action", "wait_for_ui",
+        // Media, telemetry & notifications
         "media_play_pause", "media_next", "media_previous",
         "check_battery", "check_storage", "device_info",
-        "analyze_screen", "send_message_draft", "make_call_confirm", "ask_clarification"
+        "read_notifications", "check_time_date", "check_network",
+        // Guarded high-risk & clarification actions
+        "send_message_draft", "make_call_confirm", "ask_clarification"
     )
 
     private val TARGET_REQUIRED_TYPES: Set<String> = setOf(
-        "open_app", "search_installed_apps", "search_web", "click_element",
-        "long_press_element", "send_message_draft", "make_call_confirm"
+        "open_app", "switch_app", "find_app", "search_installed_apps", "search_web",
+        "click_element", "long_press_element", "long_click_element",
+        "send_message_draft", "make_call_confirm"
     )
 
     private val ALWAYS_HIGH_RISK_TYPES: Set<String> = setOf(
@@ -302,12 +322,59 @@ object TaskPlanValidator {
                 if (el.isNotEmpty()) elements.add(el)
             }
         }
+        val visualArr = root.optJSONArray("visual_elements")
+        val visualElements = mutableListOf<VisualUiElement>()
+        if (visualArr != null) {
+            for (i in 0 until visualArr.length()) {
+                val obj = visualArr.optJSONObject(i) ?: continue
+                val label = obj.optString("label", "").trim()
+                if (label.isEmpty()) continue
+                val roleStr = obj.optString("role", "button").trim().lowercase()
+                val role = when (roleStr) {
+                    "input", "text_field", "textfield", "edittext" -> UiElementRole.TEXT_FIELD
+                    "icon" -> UiElementRole.ICON
+                    "tab" -> UiElementRole.TAB
+                    "menu" -> UiElementRole.MENU
+                    "link" -> UiElementRole.LINK
+                    "dialog" -> UiElementRole.DIALOG
+                    "list" -> UiElementRole.LIST
+                    "checkbox", "switch" -> UiElementRole.CHECKBOX
+                    "scrollable" -> UiElementRole.SCROLLABLE
+                    else -> UiElementRole.BUTTON
+                }
+                val box = obj.optJSONArray("box_2d")
+                val (normTop, normLeft, normBottom, normRight) = if (box != null && box.length() >= 4) {
+                    listOf(
+                        box.optInt(0, 0).coerceIn(0, 1000),
+                        box.optInt(1, 0).coerceIn(0, 1000),
+                        box.optInt(2, 0).coerceIn(0, 1000),
+                        box.optInt(3, 0).coerceIn(0, 1000)
+                    )
+                } else {
+                    listOf(0, 0, 0, 0)
+                }
+                val confidence = obj.optDouble("confidence", 0.75).toFloat().coerceIn(0f, 1f)
+                visualElements.add(
+                    VisualUiElement(
+                        label = label,
+                        role = role,
+                        visualHint = obj.optString("visual_hint", "").trim(),
+                        normalizedLeft = normLeft,
+                        normalizedTop = normTop,
+                        normalizedRight = normRight,
+                        normalizedBottom = normBottom,
+                        confidence = confidence
+                    )
+                )
+            }
+        }
         return ScreenAnalysisResult(
             appName = root.optString("app_name", "Current View").ifBlank { "Current View" },
             summary = root.optString("summary", "Visual analysis complete.").ifBlank { "Visual analysis complete." },
             visibleElements = elements,
             suggestedAction = root.optString("suggested_action", ""),
-            redactedSensitiveFields = true
+            redactedSensitiveFields = true,
+            visualElements = visualElements
         )
     }
 
@@ -321,12 +388,18 @@ object TaskPlanValidator {
     }
 
     private fun inferPermissionForAction(type: String): String = when (type) {
-        "click_element", "long_press_element", "type_text", "scroll_down", "scroll_up",
-        "swipe_left", "swipe_right", "swipe_up", "swipe_down", "press_back", "go_home",
-        "open_recents", "open_notifications", "open_quick_settings", "inspect_screen_elements" -> "accessibility"
+        "click_element", "long_press_element", "long_click_element",
+        "type_text", "set_text", "clear_text", "copy_text", "paste_text",
+        "select_text", "focus_element", "press_enter", "send_chat_message",
+        "scroll_down", "scroll_up", "scroll_forward", "scroll_backward",
+        "swipe", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
+        "press_back", "back", "go_home", "home", "open_recents", "recents",
+        "close_or_exit_app", "open_notifications", "open_quick_settings",
+        "inspect_screen_elements", "read_screen", "verify_action", "wait_for_ui",
+        "lock_screen" -> "accessibility"
         "open_camera" -> "camera"
         "set_brightness" -> "write_settings"
-        "analyze_screen" -> "media_projection"
+        "analyze_screen", "take_screenshot" -> "media_projection"
         else -> "none"
     }
 }

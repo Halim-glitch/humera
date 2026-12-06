@@ -3,6 +3,8 @@
     <string name="accessibility_service_label">Humera Automation Engine</string>
     <string name="accessibility_service_description">Allows Humera to perform voice-commanded taps, scrolling, navigation, and screen hierarchy inspection when you explicitly activate automation. Never reads password fields or secure banking screens.</string>
     <string name="notification_listener_label">Humera Notification Reader</string>
+    <string name="device_admin_label">Humera Optional Screen Lock</string>
+    <string name="device_admin_description">Optional fallback allowing Humera to lock your screen by voice if Accessibility Lock is unavailable. Requests force-lock policy only.</string>
     <string name="nav_home">Home</string>
     <string name="nav_conversations">Chat</string>
     <string name="nav_automation">Tasks</string>

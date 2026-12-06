@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionConfig
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
     private var launchVoiceRequested by mutableStateOf(false)
     private var openSettingsRequested by mutableStateOf(false)
     private var wakeCommandRequested by mutableStateOf<String?>(null)
+    private var requestUnlockRequested by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -123,10 +125,12 @@ class MainActivity : ComponentActivity() {
                         launchVoiceSignal = launchVoiceRequested,
                         openSettingsSignal = openSettingsRequested,
                         wakeCommandSignal = wakeCommandRequested,
+                        requestUnlockSignal = requestUnlockRequested,
                         onConsumedSignals = {
                             launchVoiceRequested = false
                             openSettingsRequested = false
                             wakeCommandRequested = null
+                            requestUnlockRequested = false
                         }
                     )
                 }
@@ -150,6 +154,9 @@ class MainActivity : ComponentActivity() {
         if (!wakeCmd.isNullOrBlank()) {
             wakeCommandRequested = wakeCmd
         }
+        if (intent?.getBooleanExtra(HumeraForegroundService.EXTRA_REQUEST_UNLOCK, false) == true) {
+            requestUnlockRequested = true
+        }
     }
 }
 
@@ -159,6 +166,7 @@ private fun HumeraRootApp(
     launchVoiceSignal: Boolean,
     openSettingsSignal: Boolean,
     wakeCommandSignal: String?,
+    requestUnlockSignal: Boolean,
     onConsumedSignals: () -> Unit,
     vm: HumeraViewModel = viewModel()
 ) {
@@ -227,7 +235,12 @@ private fun HumeraRootApp(
     val installedTtsEngines by vm.installedTtsEngines.collectAsStateWithLifecycle()
     val isRefreshingCloudVoices by vm.isRefreshingCloudVoices.collectAsStateWithLifecycle()
     val voiceStudioBanner by vm.voiceStudioBanner.collectAsStateWithLifecycle()
+    val fusedScreenSnapshot by vm.fusedScreenSnapshot.collectAsStateWithLifecycle()
+    val latestScreenContext by vm.latestScreenContext.collectAsStateWithLifecycle()
+    val pendingUnlockTask by vm.pendingUnlockTask.collectAsStateWithLifecycle()
+    val isDeviceAdminLockActive by vm.isDeviceAdminLockActive.collectAsStateWithLifecycle()
     var showScreenVisionConsentDialog by remember { mutableStateOf(false) }
+    var showDeviceAdminExplainDialog by remember { mutableStateOf(false) }
 
     val nowMs = System.currentTimeMillis()
     val healthyKeyCount = apiKeys.count {
@@ -284,6 +297,12 @@ private fun HumeraRootApp(
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             vm.startScreenCaptureService(result.resultCode, result.data!!)
         }
+    }
+
+    val deviceAdminLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        vm.refreshPermissionsAndTelemetry()
     }
 
     fun requestEssentialRuntimePermissions() {
@@ -367,8 +386,34 @@ private fun HumeraRootApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(launchVoiceSignal, openSettingsSignal, wakeCommandSignal) {
-        if (openSettingsSignal) {
+    LaunchedEffect(launchVoiceSignal, openSettingsSignal, wakeCommandSignal, requestUnlockSignal) {
+        if (requestUnlockSignal) {
+            val activity = context as? Activity
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (km != null && !km.isKeyguardLocked) {
+                vm.onDeviceUnlockedByUser()
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null && km != null) {
+                km.requestDismissKeyguard(
+                    activity,
+                    object : KeyguardManager.KeyguardDismissCallback() {
+                        override fun onDismissSucceeded() {
+                            vm.onDeviceUnlockedByUser()
+                        }
+
+                        override fun onDismissCancelled() {
+                            vm.onDeviceUnlockCancelledOrFailed("Unlock cancelled by user.")
+                        }
+
+                        override fun onDismissError() {
+                            vm.onDeviceUnlockCancelledOrFailed("Android keyguard could not be dismissed right now.")
+                        }
+                    }
+                )
+            } else {
+                vm.onDeviceUnlockCancelledOrFailed("Please unlock your device on the Android lock screen.")
+            }
+            onConsumedSignals()
+        } else if (openSettingsSignal) {
             currentTab = HumeraTab.SETTINGS
             onConsumedSignals()
         } else if (!wakeCommandSignal.isNullOrBlank()) {
@@ -534,7 +579,19 @@ private fun HumeraRootApp(
                         onCancelTasks = { vm.taskOrchestrator.cancelExecution() },
                         onOpenAccessibilitySettings = { vm.deviceControl.openAccessibilitySettings() },
                         onRequestScreenVision = { requestScreenProjectionOrAnalyze() },
-                        onClearLogs = { vm.clearAutomationLogs() }
+                        onClearLogs = { vm.clearAutomationLogs() },
+                        screenVisionStatus = screenVisionStatus,
+                        fusedScreenSnapshot = fusedScreenSnapshot,
+                        latestScreenContext = latestScreenContext,
+                        pendingUnlockTask = pendingUnlockTask,
+                        onEmergencyStop = {
+                            vm.cancelPendingUnlockTask()
+                            vm.interruptAllActivity("Emergency stop activated. All tasks and voice halted.")
+                        },
+                        onPauseScreenVision = { vm.pauseScreenCaptureService() },
+                        onResumeScreenVision = { vm.resumeScreenCaptureService() },
+                        onStopScreenVision = { vm.stopScreenCaptureService() },
+                        onCancelPendingUnlockTask = { vm.cancelPendingUnlockTask() }
                     )
 
                     HumeraTab.CONTROL -> DeviceControlScreen(
@@ -558,7 +615,11 @@ private fun HumeraRootApp(
                         onLaunchApp = { vm.appManager.launchApp(it) },
                         onOpenAppSettings = { vm.appManager.openAppSettings(it) },
                         onToggleFavoriteApp = { vm.toggleFavoriteApp(it) },
-                        onSetAppAlias = { alias, pkg -> vm.setAppVoiceAlias(alias, pkg) }
+                        onSetAppAlias = { alias, pkg -> vm.setAppVoiceAlias(alias, pkg) },
+                        isAccessibilityConnected = isAccessibilityConnected,
+                        isDeviceAdminLockActive = isDeviceAdminLockActive,
+                        onLockDevice = { vm.lockDeviceNow() },
+                        onRequestUnlockPrompt = { vm.requestUnlockAndOptionallyResume(null, speakReply = false) }
                     )
 
                     HumeraTab.SETTINGS -> SettingsScreen(
@@ -658,7 +719,19 @@ private fun HumeraRootApp(
                         onExportDiagnostics = { vm.exportRedactedDiagnostics() },
                         onDismissDiagnosticsExport = { vm.dismissExportedDiagnostics() },
                         onClearDiagnosticLogs = { vm.clearDiagnosticLogs() },
-                        onClearAllLocalData = { vm.clearAllLocalData() }
+                        onClearAllLocalData = { vm.clearAllLocalData() },
+                        fusedScreenSnapshot = fusedScreenSnapshot,
+                        latestScreenContext = latestScreenContext,
+                        isScreenProjectionActive = isScreenProjectionActive,
+                        isDeviceAdminLockActive = isDeviceAdminLockActive,
+                        onRequestScreenVision = { requestScreenProjectionOrAnalyze() },
+                        onPauseScreenVision = { vm.pauseScreenCaptureService() },
+                        onResumeScreenVision = { vm.resumeScreenCaptureService() },
+                        onStopScreenVision = { vm.stopScreenCaptureService() },
+                        onToggleLiveScreenVision = { vm.setLiveScreenVisionEnabled(it) },
+                        onOpenAccessibilitySettings = { vm.deviceControl.openAccessibilitySettings() },
+                        onRequestActivateDeviceAdmin = { showDeviceAdminExplainDialog = true },
+                        onDeactivateDeviceAdmin = { vm.deactivateDeviceAdminLock() }
                     )
                 }
             }
@@ -798,6 +871,46 @@ private fun HumeraRootApp(
                 },
                 dismissButton = {
                     TextButton(onClick = { showScreenVisionConsentDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        // Transparent Optional Device Admin Lock Explanation Dialog (strictly force-lock only)
+        if (showDeviceAdminExplainDialog) {
+            AlertDialog(
+                onDismissRequest = { showDeviceAdminExplainDialog = false },
+                containerColor = DeepGlassSurface,
+                titleContentColor = NeonCyan,
+                textContentColor = StarlightWhite,
+                title = { Text("Enable Optional Device Admin Lock?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Humera prefers Android's Accessibility Lock (no Device Admin required). Only enable Device Admin Lock if you want a fallback lock method."
+                        )
+                        Text(
+                            "• Policy Scope: Strictly limited to <force-lock/> only.\n• Humera NEVER requests wipe-data, password reset, or camera disable policies.\n• You can deactivate it in one tap right here in Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showDeviceAdminExplainDialog = false
+                            deviceAdminLauncher.launch(vm.deviceControl.createActivateDeviceAdminIntent())
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = ObsidianVoid),
+                        modifier = Modifier.testTag("device_admin_consent_continue")
+                    ) {
+                        Text("Continue to Android Settings")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeviceAdminExplainDialog = false }) {
                         Text("Cancel")
                     }
                 }

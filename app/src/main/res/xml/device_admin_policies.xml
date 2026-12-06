@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies>
+        <!-- Strictly limited to optional screen locking when user explicitly enables Device Admin fallback -->
+        <force-lock />
+    </uses-policies>
+</device-admin>

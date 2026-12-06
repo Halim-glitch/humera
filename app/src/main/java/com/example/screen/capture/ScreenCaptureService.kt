@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -31,6 +33,7 @@ import com.example.core.diagnostics.DiagnosticEventType
 import com.example.core.diagnostics.HumeraDiagnosticsLogger
 import com.example.domain.models.ScreenVisionState
 import com.example.domain.models.ScreenVisionStatus
+import com.example.screen.vision.ScreenContextFusionEngine
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -377,7 +380,16 @@ class ScreenCaptureService : Service() {
     private var isPaused: Boolean = false
 
     @Volatile
+    private var pausedByScreenOff: Boolean = false
+
+    @Volatile
     private var liveModeEnabled: Boolean = false
+
+    @Volatile
+    private var adaptiveIntervalMs: Long = LIVE_POLL_INTERVAL_MS
+
+    @Volatile
+    private var lastFramePerceptualHash: Long = 0L
 
     @Volatile
     private var lastFrameCapturedAtMs: Long = 0L
@@ -386,6 +398,72 @@ class ScreenCaptureService : Service() {
     private var cachedRecentBitmap: Bitmap? = null
 
     private var livePollingJob: Job? = null
+    private var screenStateReceiverRegistered: Boolean = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (mediaProjection != null && !isPaused) {
+                        pausedByScreenOff = true
+                        isPaused = true
+                        stopLivePolling()
+                        ScreenCaptureSessionHolder.updateStatus {
+                            it.copy(
+                                state = ScreenVisionState.PAUSED,
+                                captureError = "Screen turned off — capture paused automatically."
+                            )
+                        }
+                        refreshNotification()
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (pausedByScreenOff && mediaProjection != null && persistentPipeline != null) {
+                        pausedByScreenOff = false
+                        isPaused = false
+                        ScreenCaptureSessionHolder.updateStatus {
+                            it.copy(state = ScreenVisionState.ACTIVE, captureError = null)
+                        }
+                        if (liveModeEnabled) {
+                            startLivePolling()
+                        }
+                        refreshNotification()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        registerScreenStateReceiver()
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiverRegistered) return
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+            screenStateReceiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenStateReceiverRegistered) return
+        try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: Exception) {
+        }
+        screenStateReceiverRegistered = false
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -622,10 +700,19 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    fun setAdaptiveIntervalMs(intervalMs: Long) {
+        val clamped = intervalMs.coerceIn(MIN_FRAME_INTERVAL_MS, 5000L)
+        adaptiveIntervalMs = clamped
+        ScreenCaptureSessionHolder.updateStatus { it.copy(adaptiveIntervalMs = clamped) }
+    }
+
     fun setLiveVisionMode(enabled: Boolean) {
         liveModeEnabled = enabled && mediaProjection != null && !isPaused
         ScreenCaptureSessionHolder.updateStatus {
-            it.copy(isLiveSessionEnabled = liveModeEnabled)
+            it.copy(
+                isLiveSessionEnabled = liveModeEnabled,
+                adaptiveIntervalMs = adaptiveIntervalMs
+            )
         }
         if (liveModeEnabled) {
             startLivePolling()
@@ -641,10 +728,20 @@ class ScreenCaptureService : Service() {
             while (isActive && liveModeEnabled && !isPaused && mediaProjection != null) {
                 val frame = captureSingleFrame(forceFresh = true)
                 if (frame != null && !frame.isRecycled) {
+                    val frameHash = ScreenContextFusionEngine.computeFramePerceptualHash(frame)
+                    if (lastFramePerceptualHash != 0L &&
+                        ScreenContextFusionEngine.isFrameSimilar(lastFramePerceptualHash, frameHash)
+                    ) {
+                        ScreenCaptureSessionHolder.updateStatus {
+                            it.copy(skippedIdenticalFramesCount = it.skippedIdenticalFramesCount + 1)
+                        }
+                    } else {
+                        lastFramePerceptualHash = frameHash
+                    }
                     // Keep only latest snapshot cached cleanly; previous is recycled inside captureSingleFrame
                     frame.recycle()
                 }
-                delay(LIVE_POLL_INTERVAL_MS)
+                delay(adaptiveIntervalMs.coerceIn(MIN_FRAME_INTERVAL_MS, 5000L))
             }
         }
     }
@@ -775,6 +872,7 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterScreenStateReceiver()
         stopLivePolling()
         releasePersistentPipeline()
         ScreenCaptureSessionHolder.activeService = null

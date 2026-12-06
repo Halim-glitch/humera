@@ -25,10 +25,15 @@ import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,7 +59,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.database.AutomationLogEntity
 import com.example.domain.models.ActionRisk
+import com.example.domain.models.AutomationLatencyMetrics
+import com.example.domain.models.FusedScreenSnapshot
+import com.example.domain.models.PendingUnlockTask
 import com.example.domain.models.PlannedAction
+import com.example.domain.models.ScreenContext
+import com.example.domain.models.ScreenVisionState
+import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.StepExecutionStatus
 import com.example.domain.models.TaskExecutionState
 import com.example.ui.components.HumeraGlassCard
@@ -85,35 +96,60 @@ fun AutomationScreen(
     onCancelTasks: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestScreenVision: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    screenVisionStatus: ScreenVisionStatus = ScreenVisionStatus(),
+    fusedScreenSnapshot: FusedScreenSnapshot? = null,
+    latestScreenContext: ScreenContext? = null,
+    pendingUnlockTask: PendingUnlockTask? = null,
+    onEmergencyStop: () -> Unit = onCancelTasks,
+    onPauseScreenVision: () -> Unit = {},
+    onResumeScreenVision: () -> Unit = {},
+    onStopScreenVision: () -> Unit = {},
+    onCancelPendingUnlockTask: () -> Unit = {}
 ) {
     var multiCommandText by remember { mutableStateOf("") }
 
     val routinePresets = remember {
         listOf(
-            "Check battery, check available storage, and set volume to 40%",
-            "Chrome kholo, Google par weather search karo, aur volume 50 percent kar do",
-            "Check battery, open Wi-Fi settings, and open Notifications shade",
-            "Draft a WhatsApp message to Alex saying I'll be there in 10 minutes"
+            "ChatGPT kholo aur usme hello how are you likh kar bhej do",
+            "Instagram kholo aur halim_dev search karke follow kar do",
+            "Screen par abhi kya dikh raha hai?",
+            "YouTube kholo aur lofi music search karo",
+            "Phone lock karo",
+            "Check battery, check network status, and set volume to 40%"
         )
     }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianVoid),
+            .background(ObsidianVoid)
+            .testTag("automation_control_center"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // HEADER + EMERGENCY STOP
         item {
             Column {
-                Text("TASK ORCHESTRATOR", style = MaterialTheme.typography.headlineMedium, color = StarlightWhite)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Decompose up to 10 chained commands with dependency order & safety gates.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "AUTOMATION CONTROL CENTER",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = StarlightWhite
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "Real-time 4-layer screen vision, dynamic UI recovery & safe voice workflows.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -125,23 +161,96 @@ fun AutomationScreen(
                         modifier = Modifier.clickable { onOpenAccessibilitySettings() }
                     )
                     StatusPillBadge(
-                        label = if (isScreenProjectionActive) "SCREEN VISION ON" else "SCREEN VISION OFF",
-                        dotColor = if (isScreenProjectionActive) HoloMint else MutedSlate,
+                        label = "VISION ${screenVisionStatus.state.label}",
+                        dotColor = when (screenVisionStatus.state) {
+                            ScreenVisionState.ACTIVE -> HoloMint
+                            ScreenVisionState.PAUSED -> AmberWarning
+                            ScreenVisionState.OFF -> MutedSlate
+                        },
                         modifier = Modifier.clickable { onRequestScreenVision() }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onEmergencyStop,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AlertCrimson,
+                        contentColor = StarlightWhite
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("automation_emergency_stop")
+                ) {
+                    Icon(Icons.Default.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("EMERGENCY STOP — HALT ALL TASKS & VOICE")
+                }
+            }
+        }
+
+        // LIVE SCREEN VISION & CONTEXT CARD
+        item {
+            ScreenVisionLiveCard(
+                screenVisionStatus = screenVisionStatus,
+                fusedScreenSnapshot = fusedScreenSnapshot,
+                latestScreenContext = latestScreenContext,
+                isScreenProjectionActive = isScreenProjectionActive,
+                onRequestScreenVision = onRequestScreenVision,
+                onPauseScreenVision = onPauseScreenVision,
+                onResumeScreenVision = onResumeScreenVision,
+                onStopScreenVision = onStopScreenVision
+            )
+        }
+
+        // PENDING UNLOCK-RESUME BANNER
+        if (pendingUnlockTask != null) {
+            item {
+                HumeraGlassCard(
+                    borderColor = AmberWarning.copy(alpha = 0.8f),
+                    modifier = Modifier.testTag("pending_unlock_task_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.LockOpen, contentDescription = null, tint = AmberWarning)
+                            Spacer(Modifier.width(8.dp))
+                            Text("WAITING FOR UNLOCK", style = MaterialTheme.typography.labelLarge, color = AmberWarning)
+                        }
+                        OutlinedButton(
+                            onClick = onCancelPendingUnlockTask,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
+                            modifier = Modifier.testTag("cancel_pending_unlock_button")
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Queued after unlock: \"${pendingUnlockTask.commandText}\"",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = StarlightWhite
+                    )
+                    Text(
+                        text = "Authenticate on Android's native lock screen to automatically resume.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedSlate
                     )
                 }
             }
         }
 
-        // Command composer
+        // COMMAND COMPOSER & MULTILINGUAL ROUTINES
         item {
             HumeraGlassCard {
-                Text("MULTI-COMMAND PLANNER", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+                Text("VOICE & MULTI-COMMAND PLANNER", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = multiCommandText,
                     onValueChange = { multiCommandText = it },
-                    placeholder = { Text("e.g. Check battery, open Chrome, search weather, set volume 40%") },
+                    placeholder = { Text("e.g. ChatGPT kholo aur hello bhej do • Instagram search & follow") },
                     minLines = 2,
                     maxLines = 4,
                     shape = RoundedCornerShape(14.dp),
@@ -192,7 +301,7 @@ fun AutomationScreen(
                 }
 
                 Spacer(Modifier.height(10.dp))
-                Text("QUICK ROUTINES", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("QUICK AUTOMATION ROUTINES", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
@@ -209,15 +318,19 @@ fun AutomationScreen(
                                 .clickable { onRunMultiCommand(preset) }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            Text(preset.take(44) + if (preset.length > 44) "…" else "", style = MaterialTheme.typography.labelSmall, color = NeonCyan)
+                            Text(
+                                text = preset.take(44) + if (preset.length > 44) "…" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan
+                            )
                         }
                     }
                 }
             }
         }
 
-        // Active / Latest Execution Queue
-        if (taskState.totalCount > 0) {
+        // ACTIVE / LATEST EXECUTION QUEUE + STAGE LATENCY TELEMETRY
+        if (taskState.totalCount > 0 || taskState.currentVoiceCommand.isNotBlank()) {
             item {
                 HumeraGlassCard(borderColor = if (taskState.isRunning) HoloMint else GlassBorderCyan) {
                     Row(
@@ -226,34 +339,68 @@ fun AutomationScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${taskState.totalCount} TASKS DETECTED",
+                            text = if (taskState.totalCount > 0) "${taskState.totalCount} STEPS IN PLAN" else "LAST VOICE COMMAND",
                             style = MaterialTheme.typography.labelLarge,
                             color = HoloMint
                         )
+                        if (taskState.totalCount > 0) {
+                            Text(
+                                text = "${(taskState.progress * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NeonCyan
+                            )
+                        }
+                    }
+                    if (taskState.currentVoiceCommand.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "${(taskState.progress * 100).toInt()}%",
+                            text = "Command: \"${taskState.currentVoiceCommand}\"",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = StarlightWhite,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    taskState.currentAction?.let { active ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Active Step: ${active.label.ifBlank { active.type }}",
                             style = MaterialTheme.typography.labelMedium,
                             color = NeonCyan
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { taskState.progress.coerceIn(0f, 1f) },
-                        color = HoloMint,
-                        trackColor = ObsidianVoid,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(7.dp)
-                            .clip(RoundedCornerShape(50))
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        MetricCounter("DONE", taskState.completedCount, HoloMint)
-                        MetricCounter("PENDING", taskState.pendingCount, ElectricBlue)
-                        MetricCounter("FAILED", taskState.failedCount, AlertCrimson)
+                    if (taskState.lastActionResultNote.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Last Result: ${taskState.lastActionResultNote}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (taskState.totalCount > 0) {
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { taskState.progress.coerceIn(0f, 1f) },
+                            color = HoloMint,
+                            trackColor = ObsidianVoid,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(7.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            MetricCounter("DONE", taskState.completedCount, HoloMint)
+                            MetricCounter("PENDING", taskState.pendingCount, ElectricBlue)
+                            MetricCounter("FAILED", taskState.failedCount, AlertCrimson)
+                        }
+                    }
+                    taskState.latencyMetrics?.let { metrics ->
+                        Spacer(Modifier.height(10.dp))
+                        LatencyMetricsStrip(metrics)
                     }
                 }
             }
@@ -263,7 +410,7 @@ fun AutomationScreen(
             }
         }
 
-        // Execution Logs History
+        // EXECUTION LOGS HISTORY
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -283,7 +430,7 @@ fun AutomationScreen(
             item {
                 HumeraGlassCard(borderColor = GlassBorderSubtle) {
                     Text(
-                        text = "No task runs recorded yet. Try a preset routine or enter a multi-step command above.",
+                        text = "No task runs recorded yet. Try a preset routine or enter a multi-step voice command above.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -294,6 +441,135 @@ fun AutomationScreen(
                 ExecutionLogCard(log)
             }
         }
+    }
+}
+
+@Composable
+private fun ScreenVisionLiveCard(
+    screenVisionStatus: ScreenVisionStatus,
+    fusedScreenSnapshot: FusedScreenSnapshot?,
+    latestScreenContext: ScreenContext?,
+    isScreenProjectionActive: Boolean,
+    onRequestScreenVision: () -> Unit,
+    onPauseScreenVision: () -> Unit,
+    onResumeScreenVision: () -> Unit,
+    onStopScreenVision: () -> Unit
+) {
+    val activeApp = fusedScreenSnapshot?.applicationName?.ifBlank { fusedScreenSnapshot.packageName }
+        ?: latestScreenContext?.applicationName?.ifBlank { latestScreenContext.packageName }
+        ?: screenVisionStatus.capturedAppLabel
+    val screenTitle = fusedScreenSnapshot?.screenTitle?.ifBlank { latestScreenContext?.screenTitle.orEmpty() }
+        ?: latestScreenContext?.screenTitle.orEmpty()
+
+    HumeraGlassCard(
+        borderColor = if (isScreenProjectionActive) HoloMint.copy(alpha = 0.65f) else GlassBorderSubtle,
+        modifier = Modifier.testTag("automation_screen_vision_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Visibility, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("LIVE SCREEN VISION", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+            }
+            Text(
+                text = "${screenVisionStatus.framesCapturedCount} frames • ${screenVisionStatus.skippedIdenticalFramesCount} skipped",
+                style = MaterialTheme.typography.labelSmall,
+                color = MutedSlate
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "Current App: $activeApp" + if (screenTitle.isNotBlank()) " — $screenTitle" else "",
+            style = MaterialTheme.typography.bodyMedium,
+            color = StarlightWhite,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = "Accessibility Controls: ${latestScreenContext?.interactiveElements?.size ?: 0} • Visual Boxes: ${fusedScreenSnapshot?.visualElements?.size ?: 0} • Adaptive Interval: ${screenVisionStatus.adaptiveIntervalMs}ms",
+            style = MaterialTheme.typography.labelSmall,
+            color = MutedSlate
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (!isScreenProjectionActive) {
+                OutlinedButton(
+                    onClick = onRequestScreenVision,
+                    modifier = Modifier.weight(1f).testTag("automation_start_vision_button")
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Start Vision")
+                }
+            } else {
+                if (screenVisionStatus.state == ScreenVisionState.PAUSED) {
+                    OutlinedButton(
+                        onClick = onResumeScreenVision,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Resume")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onPauseScreenVision,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pause")
+                    }
+                }
+                OutlinedButton(
+                    onClick = onStopScreenVision,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Stop")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LatencyMetricsStrip(metrics: AutomationLatencyMetrics) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(ObsidianVoid.copy(alpha = 0.78f))
+            .border(1.dp, GlassBorderSubtle, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("automation_latency_strip")
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Speed, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("STAGE LATENCY TELEMETRY", style = MaterialTheme.typography.labelSmall, color = ElectricBlue)
+        }
+        Spacer(Modifier.height(4.dp))
+        val parts = buildList {
+            metrics.intentParsingMs?.let { add("Plan ${it}ms") }
+            metrics.actionExecutionMs?.let { add("Exec ${it}ms") }
+            metrics.verificationMs?.let { add("Verify ${it}ms") }
+            metrics.totalTaskCompletionMs?.let { add("Total ${it}ms") }
+        }
+        Text(
+            text = if (parts.isEmpty()) "Measuring stage latencies…" else parts.joinToString(" • "),
+            style = MaterialTheme.typography.labelSmall,
+            color = StarlightWhite
+        )
     }
 }
 

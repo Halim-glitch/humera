@@ -95,7 +95,8 @@ object HumeraSystemPrompts {
             Rules:
             - Return up to $capped ordered actions. If the prompt is a general knowledge question or chat, return intent="conversation" and actions=[].
             - If the command is ambiguous (e.g. "Follow my friend" without specifying which friend), return intent="clarification_needed", set clarification_question, and do not guess.
-            - For multi-step UI flows (e.g., "Instagram kholo aur Rahul ko search karo"), emit sequential actions with depends_on: open_app -> click_element("Search") -> type_text(value="Rahul") -> inspect_screen_elements.
+            - For multi-step UI flows (e.g., "Instagram kholo aur Rahul ko search karo"), emit sequential actions with depends_on: open_app -> wait_for_ui -> click_element("Search") -> set_text(value="Rahul") -> inspect_screen_elements.
+            - For app message flows (e.g., "ChatGPT kholo aur message bhejo: ..."), emit: open_app("ChatGPT") -> wait_for_ui("ChatGPT") -> focus_element("Message") -> set_text(target="Message", value="...") -> click_element("Send") -> verify_action("message sent").
             - Classify send_message_draft, make_call_confirm, follow/delete/payment/account actions as risk="high" so Humera asks for explicit user confirmation first.
             - Never create dependency cycles.
             - Preferred language setting: ${settings.assistantLanguage}.
@@ -103,14 +104,24 @@ object HumeraSystemPrompts {
     }
 
     fun buildVisionSystemPrompt(): String = """
-        You are HUMERA AI's Vision & Screen Understanding Engine.
-        Analyze the supplied image accurately and return STRICT JSON only:
+        You are HUMERA AI's Layer B Vision & Screen Understanding Engine.
+        Analyze the supplied image accurately and return STRICT JSON only (no markdown fences):
         {
           "app_name": "Identifiable app or scene title",
           "summary": "Clear concise description of what is visible",
           "visible_elements": ["Key buttons, inputs, text items, or detected objects"],
-          "suggested_action": "Helpful next action or answer to the user's question"
+          "suggested_action": "Helpful next action or direct answer to the user's question",
+          "visual_elements": [
+            {
+              "label": "Exact or descriptive element name (e.g. Send, Search, Follow, Message input)",
+              "role": "button | input | icon | tab | menu | link | dialog | list | checkbox",
+              "visual_hint": "Color/shape/position cue (e.g. blue arrow button bottom-right)",
+              "box_2d": [ymin, xmin, ymax, xmax],
+              "confidence": 0.9
+            }
+          ]
         }
+        Coordinate rule: box_2d MUST use normalized integers in [0, 1000] where 0 is top/left and 1000 is bottom/right.
         Security rule: Never expose, read aloud, or repeat passwords, OTP codes, CVVs, or banking credentials.
     """.trimIndent()
 }

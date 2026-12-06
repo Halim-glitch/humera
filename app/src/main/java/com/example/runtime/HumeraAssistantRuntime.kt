@@ -18,6 +18,8 @@ import com.example.ai.provider.AiProviderException
 import com.example.ai.provider.AiProviderType
 import com.example.ai.provider.FailoverStatusUpdate
 import com.example.automation.orchestrator.TaskOrchestrator
+import com.example.automation.planner.FastPathRoute
+import com.example.automation.planner.NaturalCommandPlanner
 import com.example.automation.planner.OfflineCommandRouter
 import com.example.core.database.ApiKeyEntity
 import com.example.core.database.AutomationLogEntity
@@ -33,21 +35,28 @@ import com.example.core.permissions.PermissionStatusTracker
 import com.example.data.local.HumeraPreferencesRepository
 import com.example.device.DeviceControlManager
 import com.example.device.InstalledAppManager
+import com.example.device.UnlockPendingTaskManager
 import com.example.domain.models.ActiveNotificationItem
 import com.example.domain.models.AssistantState
+import com.example.domain.models.AutomationLatencyMetrics
 import com.example.domain.models.DeviceTelemetry
+import com.example.domain.models.ElementBounds
+import com.example.domain.models.FusedScreenSnapshot
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.InstalledAppInfo
 import com.example.domain.models.MicOwner
+import com.example.domain.models.PendingUnlockTask
 import com.example.domain.models.PermissionStatusItem
 import com.example.domain.models.PermissionSummary
 import com.example.domain.models.ScreenAnalysisResult
 import com.example.domain.models.ScreenContext
 import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.TaskExecutionState
+import com.example.domain.models.UnlockResumeState
 import com.example.domain.models.VoiceLifecycleState
 import com.example.screen.capture.ScreenCaptureService
 import com.example.screen.capture.ScreenCaptureSessionHolder
+import com.example.screen.vision.ScreenContextFusionEngine
 import com.example.service.HumeraForegroundService
 import com.example.service.HumeraNotificationListenerService
 import com.example.service.HumeraServiceBus
@@ -245,6 +254,16 @@ class HumeraAssistantRuntime(
     val activeAudioRoute: StateFlow<String> = offlineWakeDetector.activeAudioRoute
     val enrolledWakeTemplateCount: StateFlow<Int> = offlineWakeDetector.enrolledTemplateCount
     val wakeNoiseFloorRms: StateFlow<Float> = offlineWakeDetector.noiseFloorRms
+    val screenFusionEngine = ScreenContextFusionEngine()
+    val unlockPendingTaskManager = UnlockPendingTaskManager()
+
+    private val _isDeviceAdminLockActive = MutableStateFlow(deviceControl.isDeviceAdminActive())
+    val isDeviceAdminLockActive: StateFlow<Boolean> = _isDeviceAdminLockActive.asStateFlow()
+
+    val fusedScreenSnapshot: StateFlow<FusedScreenSnapshot?> = screenFusionEngine.latestSnapshot
+    val pendingUnlockTask: StateFlow<PendingUnlockTask?> = unlockPendingTaskManager.pendingTask
+    val unlockResumeState: StateFlow<UnlockResumeState> = unlockPendingTaskManager.resumeState
+
     val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = HumeraDiagnosticsLogger.entries
 
     val taskOrchestrator = TaskOrchestrator(
@@ -256,7 +275,11 @@ class HumeraAssistantRuntime(
             _showCameraOverlay.value = true
             bringAppToFrontForConfirmation()
         },
-        onAnalyzeScreenRequested = { instruction -> analyzeCurrentScreenSuspend(instruction) }
+        onAnalyzeScreenRequested = { instruction -> analyzeCurrentScreenSuspend(instruction) },
+        fusionEngine = screenFusionEngine,
+        onVisualLocateElement = { targetQuery -> locateElementVisuallySuspend(targetQuery) },
+        onReadNotificationsRequested = { summarizeActiveNotifications() },
+        onUnlockAndResumeRequested = { followUp -> requestUnlockAndOptionallyResume(followUp, speakReply = true) }
     )
 
     val taskExecutionState: StateFlow<TaskExecutionState> = taskOrchestrator.executionState
@@ -366,10 +389,86 @@ class HumeraAssistantRuntime(
 
     fun refreshPermissionsAndTelemetry() {
         deviceControl.refreshTelemetry()
+        _isDeviceAdminLockActive.value = deviceControl.isDeviceAdminActive()
         val statuses = permissionTracker.collectAllStatuses()
         _permissionStatuses.value = statuses
         _permissionSummary.value = permissionTracker.summarizePermissions(statuses)
         speechOutput.refreshLocalCatalog()
+    }
+
+    fun lockDeviceNow(): Pair<Boolean, String> {
+        val result = deviceControl.lockDevice(accessibilityController)
+        _isDeviceAdminLockActive.value = deviceControl.isDeviceAdminActive()
+        _statusBanner.value = result.second
+        if (!result.first) {
+            _errorBanner.value = result.second
+        }
+        return result
+    }
+
+    fun deactivateDeviceAdminLock(): Boolean {
+        val removed = deviceControl.deactivateDeviceAdmin()
+        _isDeviceAdminLockActive.value = deviceControl.isDeviceAdminActive()
+        _statusBanner.value = if (removed) {
+            "Optional Device Admin lock fallback removed."
+        } else {
+            "Device Admin lock was not active."
+        }
+        return removed
+    }
+
+    fun requestUnlockAndOptionallyResume(
+        postUnlockCommand: String?,
+        speakReply: Boolean = true
+    ): Pair<Boolean, String> {
+        if (!deviceControl.isDeviceLocked()) {
+            if (!postUnlockCommand.isNullOrBlank()) {
+                submitUserCommand(postUnlockCommand, speakReply = speakReply)
+                return true to "Device is already unlocked. Running: $postUnlockCommand"
+            }
+            return true to "Your phone is already unlocked."
+        }
+        if (!postUnlockCommand.isNullOrBlank()) {
+            unlockPendingTaskManager.queuePendingTask(
+                commandText = postUnlockCommand,
+                speakReply = speakReply
+            )
+        }
+        val (launched, msg) = deviceControl.launchNativeUnlockPrompt()
+        _statusBanner.value = msg
+        return launched to msg
+    }
+
+    fun onDeviceUnlockedByUser() {
+        deviceControl.refreshTelemetry()
+        val pending = unlockPendingTaskManager.consumePendingTaskOnUnlock() ?: return
+        if (pending.commandText.isNotBlank()) {
+            _statusBanner.value = "Phone unlocked — resuming: ${pending.commandText}"
+            submitUserCommand(pending.commandText, speakReply = pending.speakReply)
+        }
+    }
+
+    fun onDeviceUnlockCancelledOrFailed(reason: String = "Unlock cancelled by user.") {
+        unlockPendingTaskManager.markCancelled(reason)
+        _statusBanner.value = reason
+    }
+
+    fun cancelPendingUnlockTask() {
+        unlockPendingTaskManager.markCancelled("Pending post-unlock task cancelled by user.")
+        _statusBanner.value = "Pending unlock task cancelled."
+    }
+
+    private fun summarizeActiveNotifications(): String {
+        if (!permissionTracker.isNotificationListenerEnabled()) {
+            return "Notification access is not enabled. Enable Notification Access in Permission Hub."
+        }
+        val items = activeNotifications.value
+        if (items.isEmpty()) return "You have no active notifications right now."
+        val summary = items.take(5).joinToString("; ") { item ->
+            val textPart = item.text.take(60)
+            "${item.appName}: ${item.title.ifBlank { textPart }}"
+        }
+        return "You have ${items.size} active notification(s). Top items: $summary."
     }
 
     fun clearError() {
@@ -1012,9 +1111,115 @@ class HumeraAssistantRuntime(
         val provider = AiProviderType.fromId(currentSettings.selectedProvider)
 
         activeAiJob = runtimeScope.launch {
+            val parseStartMs = System.currentTimeMillis()
             conversationDao.insertMessage(
                 ConversationMessageEntity(role = "user", content = input)
             )
+
+            // Fast-path multilingual natural command router (Emergency Stop, Lock, Unlock+Resume,
+            // Screen Vision queries, multi-step ChatGPT / Instagram / YouTube automation, local telemetry)
+            when (val fastRoute = NaturalCommandPlanner.tryPlan(input)) {
+                is FastPathRoute.EmergencyStop -> {
+                    unlockPendingTaskManager.clear()
+                    interruptAllActivity(fastRoute.spokenReply)
+                    conversationDao.insertMessage(
+                        ConversationMessageEntity(
+                            role = "assistant",
+                            content = fastRoute.spokenReply,
+                            taskSummary = "Emergency Stop"
+                        )
+                    )
+                    if (speakReply) speakIfAllowed(fastRoute.spokenReply, "en-IN")
+                    else finalizeNonSpokenTurn()
+                    return@launch
+                }
+                is FastPathRoute.LockDevice -> {
+                    val (ok, note) = lockDeviceNow()
+                    val reply = if (ok) {
+                        if (fastRoute.enterStandby) "$note Entering standby mode." else note
+                    } else note
+                    conversationDao.insertMessage(
+                        ConversationMessageEntity(
+                            role = "assistant",
+                            content = reply,
+                            taskSummary = if (ok) "Device Locked" else "Lock Unavailable"
+                        )
+                    )
+                    if (ok && fastRoute.enterStandby && !currentSettings.lockScreenAssistantEnabled) {
+                        setAssistantState(AssistantState.PAUSED)
+                    } else {
+                        setAssistantState(AssistantState.IDLE)
+                    }
+                    if (speakReply) speakIfAllowed(reply, "en-IN")
+                    else finalizeNonSpokenTurn()
+                    return@launch
+                }
+                is FastPathRoute.UnlockAndResume -> {
+                    val (ok, note) = requestUnlockAndOptionallyResume(fastRoute.postUnlockCommand, speakReply)
+                    val reply = if (ok) fastRoute.spokenReply else note
+                    conversationDao.insertMessage(
+                        ConversationMessageEntity(
+                            role = "assistant",
+                            content = reply,
+                            taskSummary = "Android Keyguard Unlock Flow"
+                        )
+                    )
+                    setAssistantState(AssistantState.IDLE)
+                    if (speakReply && deviceControl.isDeviceLocked()) speakIfAllowed(reply, "en-IN")
+                    else finalizeNonSpokenTurn()
+                    return@launch
+                }
+                is FastPathRoute.ScreenVisionQuery -> {
+                    handleScreenVisionVoiceQuery(
+                        query = fastRoute.prompt,
+                        detailed = fastRoute.detailed,
+                        settings = currentSettings,
+                        isOnline = online,
+                        speakReply = speakReply
+                    )
+                    return@launch
+                }
+                is FastPathRoute.PlannedAutomation -> {
+                    val parseMs = (System.currentTimeMillis() - parseStartMs).coerceAtLeast(1L)
+                    val replyText = fastRoute.spokenReply
+                    conversationDao.insertMessage(
+                        ConversationMessageEntity(
+                            role = "assistant",
+                            content = replyText,
+                            taskSummary = "${fastRoute.plan.actions.size} actions • Fast Planner (${parseMs}ms)"
+                        )
+                    )
+                    setAssistantState(AssistantState.EXECUTING)
+                    setVoiceLifecycle(VoiceLifecycleState.EXECUTING)
+                    _statusBanner.value = "${fastRoute.plan.actions.size} step(s) executing..."
+                    if (currentSettings.adaptiveScreenMonitoring) {
+                        ScreenCaptureSessionHolder.activeService?.setAdaptiveIntervalMs(900L)
+                    }
+                    if (speakReply) speakIfAllowed(replyText, "en-IN")
+
+                    taskOrchestrator.executePlan(
+                        scope = runtimeScope,
+                        plan = fastRoute.plan,
+                        prompt = input,
+                        settings = currentSettings,
+                        installedApps = _installedApps.value,
+                        aliases = appAliases.value,
+                        initialMetrics = AutomationLatencyMetrics(intentParsingMs = parseMs),
+                        onFinished = { summary ->
+                            if (currentSettings.adaptiveScreenMonitoring) {
+                                ScreenCaptureSessionHolder.activeService?.setAdaptiveIntervalMs(2500L)
+                            }
+                            _statusBanner.value = summary
+                            if (!speechOutput.isSpeaking.value) {
+                                setAssistantState(AssistantState.IDLE)
+                                finalizeNonSpokenTurn()
+                            }
+                        }
+                    )
+                    return@launch
+                }
+                null -> Unit
+            }
 
             if (currentSettings.localOnlyMode || !online) {
                 handleOfflineOrLocalCommand(input, speakReply, isLocalOnly = currentSettings.localOnlyMode)
@@ -1029,7 +1234,7 @@ class HumeraAssistantRuntime(
                 val wantsVisualScreenshot = looksLikeVisualScreenshotRequest(input)
                 val wantsScreenReading = looksLikeScreenReadingQuery(input)
 
-                // System A (Accessibility-first): Answer screen-reading queries using structured Accessibility ScreenContext
+                // Layer A (Accessibility-first): Answer screen-reading queries using structured Accessibility ScreenContext
                 // BEFORE taking unnecessary MediaProjection screenshots!
                 val accessibilityContext = if (wantsScreenReading && !wantsVisualScreenshot) {
                     accessibilityController.getFreshOrCachedScreenContext()?.takeUnless { it.isEmpty }
@@ -1343,22 +1548,188 @@ class HumeraAssistantRuntime(
         }
     }
 
+    private suspend fun handleScreenVisionVoiceQuery(
+        query: String,
+        detailed: Boolean,
+        settings: HumeraSettings,
+        isOnline: Boolean,
+        speakReply: Boolean
+    ) {
+        if (!settings.screenVisionEnabled) {
+            val msg = "Screen Understanding is turned off in Settings -> Screen Vision & Device Lock."
+            conversationDao.insertMessage(ConversationMessageEntity(role = "assistant", content = msg, taskSummary = "Screen Vision Off"))
+            _statusBanner.value = msg
+            setAssistantState(AssistantState.IDLE)
+            if (speakReply) speakIfAllowed(msg, "en-IN") else finalizeNonSpokenTurn()
+            return
+        }
+
+        val a11yStart = System.currentTimeMillis()
+        val a11yCtx = accessibilityController.extractScreenContext()?.takeUnless { it.isEmpty }
+        val a11yMs = (System.currentTimeMillis() - a11yStart).coerceAtLeast(1L)
+
+        val wantsImageCapture = query.lowercase().let {
+            it.contains("image") || it.contains("photo") || it.contains("picture") || it.contains("screenshot") || it.contains("chart")
+        }
+        val projectionActive = ScreenCaptureSessionHolder.isProjectionActive.value && ScreenCaptureSessionHolder.activeService != null
+
+        // Use Layer B Visual Screen Understanding when projection is active, online, and screenshot AI processing is consented
+        if (isOnline && !settings.localOnlyMode && projectionActive && settings.allowAiScreenshotProcessing &&
+            (wantsImageCapture || a11yCtx == null || detailed)
+        ) {
+            val (ok, summary) = analyzeCurrentScreenSuspend(
+                instruction = if (detailed) "$query Explain in clear detail in the user's language." else query
+            )
+            _statusBanner.value = summary
+            if (!ok) {
+                setAssistantState(AssistantState.ERROR)
+                if (speakReply) speakIfAllowed(summary, "en-IN") else finalizeNonSpokenTurn()
+            }
+            return
+        }
+
+        if (a11yCtx != null) {
+            val fused = screenFusionEngine.fuse(accessibilityContext = a11yCtx)
+            if (!isOnline || settings.localOnlyMode) {
+                val localSummary = buildString {
+                    append("You are in ${fused.applicationName}.")
+                    if (fused.screenTitle.isNotBlank()) append(" Screen: ${fused.screenTitle}.")
+                    val buttons = a11yCtx.interactiveElements.take(6).map { it.displayLabel }.filter { it.isNotBlank() }
+                    if (buttons.isNotEmpty()) append(" Available options: ${buttons.joinToString(", ")}.")
+                }
+                conversationDao.insertMessage(
+                    ConversationMessageEntity(
+                        role = "assistant",
+                        content = localSummary,
+                        taskSummary = "Layer A Accessibility (${a11yMs}ms)"
+                    )
+                )
+                _statusBanner.value = localSummary
+                setAssistantState(AssistantState.IDLE)
+                if (speakReply) speakIfAllowed(localSummary, "en-IN") else finalizeNonSpokenTurn()
+                return
+            }
+
+            try {
+                setAssistantState(AssistantState.SCREEN_VISION)
+                val history = conversationDao.getRecentMessages(10).reversed()
+                val memoryItems = memoryDao.getAllMemories()
+                val prompt = buildString {
+                    appendLine("User question about their active Android screen: $query")
+                    appendLine("Reply naturally in the user's language (Hindi/Hinglish/Bengali/English).")
+                    appendLine(fused.toUnifiedPromptContext())
+                }
+                val completion = aiEngine.streamConversation(
+                    userMessage = prompt,
+                    historyEntities = history,
+                    settings = settings,
+                    memories = memoryItems,
+                    onPartialResponse = { _streamingResponse.value = it },
+                    onResetPartial = { _streamingResponse.value = "" }
+                )
+                _streamingResponse.value = ""
+                val answer = completion.text.ifBlank { "I can see ${fused.applicationName}, with ${a11yCtx.interactiveElements.size} interactive controls." }
+                conversationDao.insertMessage(
+                    ConversationMessageEntity(
+                        role = "assistant",
+                        content = answer,
+                        taskSummary = "Screen Context • ${completion.displayModelVersion}"
+                    )
+                )
+                _statusBanner.value = "Screen analyzed (${a11yMs}ms A11y)"
+                setAssistantState(AssistantState.IDLE)
+                if (speakReply) speakIfAllowed(answer, "en-IN") else finalizeNonSpokenTurn()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val fallback = "Visible in ${fused.applicationName}: ${a11yCtx.visibleText.take(6).joinToString(" • ")}"
+                _errorBanner.value = e.localizedMessage
+                _statusBanner.value = fallback
+                setAssistantState(AssistantState.IDLE)
+                if (speakReply) speakIfAllowed(fallback, "en-IN") else finalizeNonSpokenTurn()
+            }
+            return
+        }
+
+        val guide = "To inspect your screen, enable Humera Accessibility Service or start Screen Vision capture in Settings -> Screen Vision & Device Lock."
+        conversationDao.insertMessage(ConversationMessageEntity(role = "assistant", content = guide, taskSummary = "Screen Vision Setup Needed"))
+        _statusBanner.value = guide
+        setAssistantState(AssistantState.IDLE)
+        if (speakReply) speakIfAllowed(guide, "en-IN") else finalizeNonSpokenTurn()
+    }
+
+    /**
+     * Layer B visual localization helper invoked by [TaskOrchestrator] dynamic recovery when an element
+     * cannot be matched via Accessibility UI tree alone. Respects privacy consent and FLAG_SECURE.
+     */
+    private suspend fun locateElementVisuallySuspend(targetQuery: String): ElementBounds? {
+        val currentSettings = settings.value
+        if (!currentSettings.screenVisionEnabled || !currentSettings.allowAiScreenshotProcessing || currentSettings.localOnlyMode) {
+            return null
+        }
+        val service = ScreenCaptureSessionHolder.activeService ?: return null
+        if (!ScreenCaptureSessionHolder.isProjectionActive.value) return null
+        var bmp: Bitmap? = null
+        return try {
+            bmp = service.captureSingleFrame(forceFresh = true) ?: return null
+            if (ScreenCaptureSessionHolder.isFrameLikelySecureBlackout(bmp)) return null
+            val a11yCtx = accessibilityController.extractScreenContext()
+            val dm = appContext.resources.displayMetrics
+            val result = aiEngine.analyzeImage(
+                bitmap = bmp,
+                instruction = "Locate the exact UI element matching \"$targetQuery\" and return its visual_elements bounding box in box_2d [ymin,xmin,ymax,xmax] normalized to 0..1000.",
+                settings = currentSettings,
+                accessibilityHierarchyContext = a11yCtx?.toPromptSummary().orEmpty()
+            )
+            val snapshot = screenFusionEngine.fuse(
+                accessibilityContext = a11yCtx,
+                visualAnalysis = result,
+                rawVisualElements = result.visualElements,
+                screenWidthPx = dm.widthPixels,
+                screenHeightPx = dm.heightPixels,
+                frameHash = ScreenContextFusionEngine.computeFramePerceptualHash(bmp)
+            )
+            screenFusionEngine.matchTargetElement(targetQuery, snapshot)?.bounds?.takeIf { it.isValid }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (bmp != null && !bmp.isRecycled) bmp.recycle()
+        }
+    }
+
     private suspend fun analyzeCurrentScreenSuspend(instruction: String): Pair<Boolean, String> {
+        val currentSettings = settings.value
+        if (!currentSettings.screenVisionEnabled) {
+            val note = "Screen Understanding is disabled in Settings -> Screen Vision & Device Lock."
+            _visionError.value = note
+            return false to note
+        }
         val service = ScreenCaptureSessionHolder.activeService
         val accessibilityContext = accessibilityController.extractScreenContext()?.takeUnless { it.isEmpty }
-        if (service == null || !ScreenCaptureSessionHolder.isProjectionActive.value) {
+        if (service == null || !ScreenCaptureSessionHolder.isProjectionActive.value || !currentSettings.allowAiScreenshotProcessing) {
             if (accessibilityContext != null) {
+                screenFusionEngine.fuse(accessibilityContext = accessibilityContext)
                 val summary = accessibilityContext.toPromptSummary()
                 _latestVisionResult.value = ScreenAnalysisResult(
                     appName = accessibilityContext.applicationName.ifBlank { accessibilityContext.packageName },
-                    summary = "Accessibility Screen Context (System A): ${accessibilityContext.visibleText.take(6).joinToString(" • ")}",
+                    summary = "Accessibility Screen Context (Layer A): ${accessibilityContext.visibleText.take(6).joinToString(" • ")}",
                     visibleElements = accessibilityContext.interactiveElements.take(8).map { it.displayLabel },
-                    suggestedAction = "Enable Screen Vision (MediaProjection) for visual/image analysis."
+                    suggestedAction = if (!currentSettings.allowAiScreenshotProcessing) {
+                        "AI screenshot upload is disabled in Privacy settings (Accessibility-only mode)."
+                    } else {
+                        "Enable Screen Vision (MediaProjection) for visual/image analysis."
+                    }
                 )
                 return true to summary
             }
-            val note = ScreenCaptureSessionHolder.lastTerminationReason.value
-                ?: "Screen capture permission is not active. Tap Screen Vision to grant Android MediaProjection consent first."
+            val note = if (!currentSettings.allowAiScreenshotProcessing) {
+                "AI screenshot processing is disabled in Settings and Accessibility context is unavailable."
+            } else {
+                ScreenCaptureSessionHolder.lastTerminationReason.value
+                    ?: "Screen capture permission is not active. Tap Screen Vision to grant Android MediaProjection consent first."
+            }
             _visionError.value = note
             return false to note
         }
@@ -1367,7 +1738,9 @@ class HumeraAssistantRuntime(
         setAssistantState(AssistantState.SCREEN_VISION)
         var capturedBitmap: Bitmap? = null
         return try {
+            val captureStart = System.currentTimeMillis()
             capturedBitmap = service.captureSingleFrame()
+            val captureMs = (System.currentTimeMillis() - captureStart).coerceAtLeast(1L)
             if (capturedBitmap == null) {
                 val msg = "Unable to capture screen frame. Screen sharing may be paused or ended."
                 _visionError.value = msg
@@ -1375,24 +1748,46 @@ class HumeraAssistantRuntime(
                 return false to msg
             }
             if (ScreenCaptureSessionHolder.isFrameLikelySecureBlackout(capturedBitmap)) {
+                screenFusionEngine.fuse(
+                    accessibilityContext = accessibilityContext,
+                    isProtectedWindow = true
+                )
                 val msg = "Protected or secure screen detected. Humera respects Android FLAG_SECURE and will not capture protected content."
                 _visionError.value = msg
                 setAssistantState(AssistantState.IDLE)
                 return false to msg
             }
+            val frameHash = ScreenContextFusionEngine.computeFramePerceptualHash(capturedBitmap)
             val hierarchy = accessibilityContext?.toPromptSummary() ?: accessibilityController.inspectCurrentScreen()
+            val visionStart = System.currentTimeMillis()
             val result = aiEngine.analyzeImage(
                 bitmap = capturedBitmap,
                 instruction = instruction,
-                settings = settings.value,
+                settings = currentSettings,
                 accessibilityHierarchyContext = hierarchy
+            )
+            val visionMs = (System.currentTimeMillis() - visionStart).coerceAtLeast(1L)
+            val dm = appContext.resources.displayMetrics
+            screenFusionEngine.fuse(
+                accessibilityContext = accessibilityContext,
+                visualAnalysis = result,
+                rawVisualElements = result.visualElements,
+                screenWidthPx = dm.widthPixels,
+                screenHeightPx = dm.heightPixels,
+                frameHash = frameHash
+            )
+            HumeraDiagnosticsLogger.log(
+                DiagnosticEventType.LATENCY_METRIC,
+                "Screen Vision analyzed (capture=${captureMs}ms, vision=${visionMs}ms)",
+                metadata = mapOf("captureMs" to captureMs.toString(), "visionMs" to visionMs.toString())
             )
             _latestVisionResult.value = result
             conversationDao.insertMessage(
                 ConversationMessageEntity(
                     role = "assistant",
                     content = "[Screen Vision — ${result.appName}]\n${result.summary}\n${result.suggestedAction}",
-                    languageTag = "EN"
+                    languageTag = "EN",
+                    taskSummary = "Screen Vision • ${captureMs + visionMs}ms"
                 )
             )
             setAssistantState(AssistantState.IDLE)

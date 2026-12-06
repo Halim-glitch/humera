@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.FlashlightOff
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
@@ -78,6 +80,7 @@ import com.example.domain.models.ActiveNotificationItem
 import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.InstalledAppInfo
 import com.example.ui.components.HumeraGlassCard
+import com.example.ui.components.StatusPillBadge
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.DeepGlassSurface
 import com.example.ui.theme.ElectricBlue
@@ -112,7 +115,11 @@ fun DeviceControlScreen(
     onLaunchApp: (String) -> Unit,
     onOpenAppSettings: (String) -> Unit,
     onToggleFavoriteApp: (String) -> Unit,
-    onSetAppAlias: (String, String) -> Unit
+    onSetAppAlias: (String, String) -> Unit,
+    isAccessibilityConnected: Boolean = false,
+    isDeviceAdminLockActive: Boolean = false,
+    onLockDevice: () -> Unit = {},
+    onRequestUnlockPrompt: () -> Unit = {}
 ) {
     var volumeSlider by remember(telemetry.mediaVolumePercent) {
         mutableFloatStateOf(telemetry.mediaVolumePercent.toFloat())
@@ -295,13 +302,55 @@ fun DeviceControlScreen(
                             modifier = Modifier.weight(1f)
                         )
                         ControlGridButton(
+                            icon = Icons.Default.Lock,
+                            label = "Lock Phone",
+                            highlighted = isAccessibilityConnected || isDeviceAdminLockActive,
+                            onClick = onLockDevice,
+                            modifier = Modifier.weight(1f).testTag("device_lock_button")
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        ControlGridButton(
                             icon = Icons.Default.Home,
-                            label = "Home / QS",
+                            label = "Home",
+                            highlighted = false,
+                            onClick = onNavigateHome,
+                            modifier = Modifier.weight(1f)
+                        )
+                        ControlGridButton(
+                            icon = Icons.Default.Settings,
+                            label = "Quick Settings",
                             highlighted = false,
                             onClick = onOpenQuickSettings,
                             modifier = Modifier.weight(1f)
                         )
+                        ControlGridButton(
+                            icon = Icons.Default.LockOpen,
+                            label = if (telemetry.isDeviceLocked) "Unlock" else "Unlocked",
+                            highlighted = telemetry.isDeviceLocked,
+                            onClick = onRequestUnlockPrompt,
+                            modifier = Modifier.weight(1f).testTag("device_unlock_button")
+                        )
                     }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPillBadge(
+                        label = if (telemetry.isDeviceLocked) "LOCKED" else "UNLOCKED",
+                        dotColor = if (telemetry.isDeviceLocked) AmberWarning else HoloMint
+                    )
+                    StatusPillBadge(
+                        label = when {
+                            isAccessibilityConnected -> "LOCK: ACCESSIBILITY"
+                            isDeviceAdminLockActive -> "LOCK: DEVICE ADMIN"
+                            else -> "LOCK: SETUP NEEDED"
+                        },
+                        dotColor = if (isAccessibilityConnected || isDeviceAdminLockActive) HoloMint else MutedSlate
+                    )
                 }
             }
         }

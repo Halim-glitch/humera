@@ -61,11 +61,13 @@ import com.example.core.database.MemoryItemEntity
 import com.example.core.diagnostics.DiagnosticLogEntry
 import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
+import com.example.domain.models.FusedScreenSnapshot
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.MicOwner
 import com.example.domain.models.PermissionStatus
 import com.example.domain.models.PermissionStatusItem
 import com.example.domain.models.PermissionSummary
+import com.example.domain.models.ScreenContext
 import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.VoiceLifecycleState
 import com.example.ui.components.HumeraGlassCard
@@ -176,7 +178,19 @@ fun SettingsScreen(
     onExportDiagnostics: () -> Unit = {},
     onDismissDiagnosticsExport: () -> Unit = {},
     onClearDiagnosticLogs: () -> Unit = {},
-    onClearAllLocalData: () -> Unit = {}
+    onClearAllLocalData: () -> Unit = {},
+    fusedScreenSnapshot: FusedScreenSnapshot? = null,
+    latestScreenContext: ScreenContext? = null,
+    isScreenProjectionActive: Boolean = false,
+    isDeviceAdminLockActive: Boolean = false,
+    onRequestScreenVision: () -> Unit = {},
+    onPauseScreenVision: () -> Unit = {},
+    onResumeScreenVision: () -> Unit = {},
+    onStopScreenVision: () -> Unit = {},
+    onToggleLiveScreenVision: (Boolean) -> Unit = {},
+    onOpenAccessibilitySettings: () -> Unit = {},
+    onRequestActivateDeviceAdmin: () -> Unit = {},
+    onDeactivateDeviceAdmin: () -> Unit = {}
 ) {
     var previewState by remember { mutableStateOf(AssistantState.IDLE) }
     var newMemKey by remember { mutableStateOf("") }
@@ -205,9 +219,10 @@ fun SettingsScreen(
         "Wake Word" to (5 + sectionOffset),
         "Floating Orb" to (6 + sectionOffset),
         "Permissions" to (7 + sectionOffset),
-        "Automation" to (8 + sectionOffset),
-        "Privacy" to (10 + sectionOffset),
-        "Diagnostics" to (11 + sectionOffset)
+        "Screen Vision" to (8 + sectionOffset),
+        "Automation" to (9 + sectionOffset),
+        "Privacy" to (11 + sectionOffset),
+        "Diagnostics" to (12 + sectionOffset)
     )
 
     LazyColumn(
@@ -505,6 +520,28 @@ fun SettingsScreen(
                 onPermissionAction = onPermissionAction,
                 onVerifyAllPermissions = onVerifyAllPermissions,
                 onLaunchSetupWizard = onLaunchSetupWizard
+            )
+        }
+
+        // SECTION 6B — SCREEN VISION, ADAPTIVE MONITORING & DEVICE LOCK
+        item {
+            ScreenVisionSettingsSection(
+                settings = settings,
+                screenVisionStatus = screenVisionStatus,
+                fusedScreenSnapshot = fusedScreenSnapshot,
+                latestScreenContext = latestScreenContext,
+                isAccessibilityConnected = isAccessibilityConnected,
+                isScreenProjectionActive = isScreenProjectionActive,
+                isDeviceAdminLockActive = isDeviceAdminLockActive,
+                onUpdateSettings = onUpdateSettings,
+                onRequestScreenVision = onRequestScreenVision,
+                onPauseScreenVision = onPauseScreenVision,
+                onResumeScreenVision = onResumeScreenVision,
+                onStopScreenVision = onStopScreenVision,
+                onToggleLiveScreenVision = onToggleLiveScreenVision,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onRequestActivateDeviceAdmin = onRequestActivateDeviceAdmin,
+                onDeactivateDeviceAdmin = onDeactivateDeviceAdmin
             )
         }
 

@@ -190,6 +190,22 @@ class HumeraForegroundService : Service() {
     private val powerStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             syncOrbPowerMode()
+            when (intent?.action) {
+                Intent.ACTION_USER_PRESENT -> {
+                    HumeraApplication.getRuntime(this@HumeraForegroundService).onDeviceUnlockedByUser()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (!latestSettings.lockScreenAssistantEnabled && HumeraServiceBus.isWakeStandbyActive.value) {
+                        HumeraApplication.getRuntime(this@HumeraForegroundService).offlineWakeDetector.pause()
+                        HumeraServiceBus.publishWakeStatus(false, "Paused while locked (enable Lock-Screen Assistant in Settings to listen while locked)")
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (HumeraServiceBus.isForegroundRunning.value && !HumeraServiceBus.isPaused.value) {
+                        syncWakeStandby(latestSettings)
+                    }
+                }
+            }
         }
     }
     private var receiverRegistered = false
@@ -540,6 +556,7 @@ class HumeraForegroundService : Service() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
             addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
         }
         try {
@@ -682,5 +699,6 @@ class HumeraForegroundService : Service() {
         const val EXTRA_LAUNCH_VOICE = "extra_launch_voice"
         const val EXTRA_OPEN_SETTINGS = "extra_open_settings"
         const val EXTRA_WAKE_COMMAND = "extra_wake_command"
+        const val EXTRA_REQUEST_UNLOCK = "extra_request_unlock"
     }
 }

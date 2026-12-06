@@ -75,6 +75,10 @@ class HumeraPreferencesRepository(private val context: Context) {
         val LOCAL_ONLY_MODE = booleanPreferencesKey("local_only_mode")
         val SCREEN_SHARING = booleanPreferencesKey("screen_sharing")
         val LIVE_SCREEN_VISION = booleanPreferencesKey("live_screen_vision")
+        val SCREEN_VISION_ENABLED = booleanPreferencesKey("screen_vision_enabled")
+        val ALLOW_AI_SCREENSHOT_PROCESSING = booleanPreferencesKey("allow_ai_screenshot_processing")
+        val ADAPTIVE_SCREEN_MONITORING = booleanPreferencesKey("adaptive_screen_monitoring")
+        val LOCK_SCREEN_ASSISTANT = booleanPreferencesKey("lock_screen_assistant_enabled")
         val MIC_ALLOWED = booleanPreferencesKey("mic_allowed")
         val CAMERA_ALLOWED = booleanPreferencesKey("camera_allowed")
         val PERSONALIZATION = booleanPreferencesKey("personalization")
@@ -141,6 +145,10 @@ class HumeraPreferencesRepository(private val context: Context) {
             localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: false,
             screenSharingEnabled = prefs[Keys.SCREEN_SHARING] ?: false,
             liveScreenVisionEnabled = prefs[Keys.LIVE_SCREEN_VISION] ?: false,
+            screenVisionEnabled = prefs[Keys.SCREEN_VISION_ENABLED] ?: true,
+            allowAiScreenshotProcessing = prefs[Keys.ALLOW_AI_SCREENSHOT_PROCESSING] ?: true,
+            adaptiveScreenMonitoring = prefs[Keys.ADAPTIVE_SCREEN_MONITORING] ?: true,
+            lockScreenAssistantEnabled = prefs[Keys.LOCK_SCREEN_ASSISTANT] ?: false,
             microphoneAllowed = prefs[Keys.MIC_ALLOWED] ?: true,
             cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
             personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
@@ -217,6 +225,10 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.LOCAL_ONLY_MODE] = updated.localOnlyMode
             prefs[Keys.SCREEN_SHARING] = updated.screenSharingEnabled
             prefs[Keys.LIVE_SCREEN_VISION] = updated.liveScreenVisionEnabled
+            prefs[Keys.SCREEN_VISION_ENABLED] = updated.screenVisionEnabled
+            prefs[Keys.ALLOW_AI_SCREENSHOT_PROCESSING] = updated.allowAiScreenshotProcessing
+            prefs[Keys.ADAPTIVE_SCREEN_MONITORING] = updated.adaptiveScreenMonitoring
+            prefs[Keys.LOCK_SCREEN_ASSISTANT] = updated.lockScreenAssistantEnabled
             prefs[Keys.MIC_ALLOWED] = updated.microphoneAllowed
             prefs[Keys.CAMERA_ALLOWED] = updated.cameraAllowed
             prefs[Keys.PERSONALIZATION] = updated.personalizationEnabled

@@ -37,7 +37,13 @@ enum class DiagnosticEventType(val label: String) {
     ACCESSIBILITY_CONTEXT_EXTRACTED("Accessibility Context"),
     SCREEN_PROJECTION_STARTED("Screen Projection Started"),
     SCREEN_FRAME_CAPTURED("Screen Frame Captured"),
-    SCREEN_PROJECTION_REVOKED("Screen Projection Revoked")
+    SCREEN_PROJECTION_REVOKED("Screen Projection Revoked"),
+    SCREEN_CONTEXT_FUSED("Screen Context Fused"),
+    AUTOMATION_ACTION_EXECUTED("Automation Action"),
+    AUTOMATION_RECOVERY_ATTEMPT("UI Recovery"),
+    DEVICE_LOCK_RESULT("Device Lock"),
+    KEYGUARD_UNLOCK_EVENT("Keyguard Unlock"),
+    LATENCY_METRIC("Stage Latency")
 }
 
 data class DiagnosticLogEntry(

@@ -123,7 +123,10 @@ data class TaskExecutionState(
     val actions: List<PlannedAction> = emptyList(),
     val isRunning: Boolean = false,
     val pendingConfirmation: PlannedAction? = null,
-    val summaryMessage: String = ""
+    val summaryMessage: String = "",
+    val currentVoiceCommand: String = "",
+    val lastActionResultNote: String = "",
+    val latencyMetrics: AutomationLatencyMetrics? = null
 ) {
     val totalCount: Int get() = actions.size
     val completedCount: Int get() = actions.count { it.status == StepExecutionStatus.COMPLETED }
@@ -144,7 +147,8 @@ data class ScreenAnalysisResult(
     val visibleElements: List<String>,
     val suggestedAction: String,
     val redactedSensitiveFields: Boolean = false,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val visualElements: List<VisualUiElement> = emptyList()
 )
 
 data class DeviceTelemetry(
@@ -236,10 +240,14 @@ data class HumeraSettings(
     val retryCount: Int = 1,
     val confirmSensitiveActions: Boolean = true,
 
-    // Privacy, Retention & First-Launch Onboarding
+    // Privacy, Retention, Screen Vision & First-Launch Onboarding
     val localOnlyMode: Boolean = false,
     val screenSharingEnabled: Boolean = false,
     val liveScreenVisionEnabled: Boolean = false,
+    val screenVisionEnabled: Boolean = true,
+    val allowAiScreenshotProcessing: Boolean = true,
+    val adaptiveScreenMonitoring: Boolean = true,
+    val lockScreenAssistantEnabled: Boolean = false,
     val microphoneAllowed: Boolean = true,
     val cameraAllowed: Boolean = true,
     val personalizationEnabled: Boolean = true,

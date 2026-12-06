@@ -5,15 +5,25 @@ import android.view.KeyEvent
 import com.example.accessibility.controller.AccessibilityController
 import com.example.core.database.AutomationLogDao
 import com.example.core.database.AutomationLogEntity
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
+import com.example.device.AppCapabilityRegistry
+import com.example.device.AppResolutionStatus
 import com.example.device.DeviceControlManager
 import com.example.device.InstalledAppManager
 import com.example.domain.models.ActionRisk
+import com.example.domain.models.AutomationLatencyMetrics
+import com.example.domain.models.ElementBounds
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.InstalledAppInfo
 import com.example.domain.models.PlannedAction
+import com.example.domain.models.ScreenContext
 import com.example.domain.models.StepExecutionStatus
 import com.example.domain.models.TaskExecutionState
 import com.example.domain.models.TaskPlan
+import com.example.domain.models.UiElementRole
+import com.example.screen.vision.ElementMatchSource
+import com.example.screen.vision.ScreenContextFusionEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -67,32 +78,35 @@ class AndroidActionExecutorGateway(
     private val appManager: InstalledAppManager,
     private val accessibilityController: AccessibilityController,
     private val onOpenCameraRequested: () -> Unit,
-    private val onAnalyzeScreenRequested: suspend (String) -> Pair<Boolean, String>
+    private val onAnalyzeScreenRequested: suspend (String) -> Pair<Boolean, String>,
+    private val fusionEngine: ScreenContextFusionEngine = ScreenContextFusionEngine(),
+    private val onVisualLocateElement: (suspend (String) -> ElementBounds?)? = null,
+    private val onReadNotificationsRequested: (() -> String)? = null,
+    private val onUnlockAndResumeRequested: ((String?) -> Pair<Boolean, String>)? = null
 ) : ActionExecutorGateway {
+
+    private var lastPreActionContext: ScreenContext? = null
 
     override suspend fun executeAndVerify(
         action: PlannedAction,
         installedApps: List<InstalledAppInfo>,
         aliases: Map<String, String>
     ): ActionExecutionOutcome {
-        return when (action.type) {
-            "open_app" -> {
-                val match = appManager.findPackageByNameOrAlias(action.target, installedApps, aliases)
-                val targetPkg = match?.packageName ?: action.target.takeIf { it.contains('.') }
-                if (targetPkg != null && appManager.launchApp(targetPkg)) {
-                    val label = match?.appName ?: targetPkg
-                    ActionExecutionOutcome(true, verified = true, note = "Launched $label.")
-                } else {
-                    ActionExecutionOutcome(false, verified = false, note = "App \"${action.target}\" not found among installed launchable apps.")
-                }
+        val stepStartMs = System.currentTimeMillis()
+        val outcome = when (action.type) {
+            "open_app", "switch_app" -> handleOpenApp(action, installedApps, aliases)
+            "close_or_exit_app" -> {
+                val res = accessibilityController.navigateHome()
+                ActionExecutionOutcome(res.first, res.first, if (res.first) "Exited active app to Home." else res.second)
             }
-            "search_installed_apps" -> {
-                val matches = appManager.searchInstalledApps(action.target.ifBlank { action.value }, installedApps, aliases)
+            "find_app", "search_installed_apps" -> {
+                val query = action.target.ifBlank { action.value }
+                val matches = appManager.searchInstalledApps(query, installedApps, aliases)
                 if (matches.isNotEmpty()) {
                     val names = matches.take(6).joinToString(", ") { it.appName }
                     ActionExecutionOutcome(true, verified = true, note = "Found ${matches.size} app(s): $names.")
                 } else {
-                    ActionExecutionOutcome(false, verified = false, note = "No installed launchable apps matched \"${action.target}\".")
+                    ActionExecutionOutcome(false, verified = false, note = "No installed launchable apps matched \"$query\".")
                 }
             }
             "search_web" -> {
@@ -120,7 +134,7 @@ class AndroidActionExecutorGateway(
                 ActionExecutionOutcome(ok, verified = ok, note = note)
             }
             "toggle_flashlight" -> {
-                val desired = when (action.value.lowercase()) {
+                val desired = when (action.value.lowercase(Locale.ROOT)) {
                     "on", "true", "enable" -> true
                     "off", "false", "disable" -> false
                     else -> null
@@ -161,6 +175,33 @@ class AndroidActionExecutorGateway(
                 val ok = deviceControl.openAppNotificationSettings()
                 ActionExecutionOutcome(ok, ok, if (ok) "Opened Notification settings." else "Unable to open Notification settings.")
             }
+            "navigate_to_settings" -> {
+                val targetLow = action.target.lowercase(Locale.ROOT)
+                val ok = when {
+                    targetLow.contains("wifi") -> deviceControl.openWifiSettings()
+                    targetLow.contains("bluetooth") -> deviceControl.openBluetoothSettings()
+                    targetLow.contains("display") -> deviceControl.openDisplaySettings()
+                    targetLow.contains("sound") -> deviceControl.openSoundSettings()
+                    targetLow.contains("location") -> deviceControl.openLocationSettings()
+                    targetLow.contains("accessibility") -> deviceControl.openAccessibilitySettings()
+                    targetLow.contains("battery") -> deviceControl.openBatteryOptimizationSettings()
+                    else -> deviceControl.openSettingsScreen(android.provider.Settings.ACTION_SETTINGS)
+                }
+                ActionExecutionOutcome(ok, ok, if (ok) "Opened Android ${action.target.ifBlank { "System" }} Settings." else "Unable to open Settings.")
+            }
+            "lock_screen" -> {
+                val (ok, note) = deviceControl.lockDevice(accessibilityController)
+                ActionExecutionOutcome(ok, ok, note)
+            }
+            "unlock_and_resume" -> {
+                val callback = onUnlockAndResumeRequested
+                if (callback != null) {
+                    val (ok, note) = callback(action.value.ifBlank { action.target }.ifBlank { null })
+                    ActionExecutionOutcome(ok, ok, note)
+                } else {
+                    ActionExecutionOutcome(false, false, "Unlock-and-resume handler is not attached.")
+                }
+            }
             "media_play_pause" -> {
                 val note = deviceControl.controlMediaPlayback(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
                 val ok = !note.startsWith("Media control unavailable")
@@ -183,35 +224,89 @@ class AndroidActionExecutorGateway(
             }
             "check_storage" -> {
                 val t = deviceControl.refreshTelemetry()
-                ActionExecutionOutcome(true, true, String.format("%.1f GB free of %.1f GB.", t.availableStorageGb, t.totalStorageGb))
+                ActionExecutionOutcome(true, true, String.format(Locale.US, "%.1f GB free of %.1f GB.", t.availableStorageGb, t.totalStorageGb))
+            }
+            "check_time_date" -> {
+                ActionExecutionOutcome(true, true, deviceControl.getCurrentTimeDateSummary())
+            }
+            "check_network" -> {
+                ActionExecutionOutcome(true, true, deviceControl.getNetworkStatusSummary())
+            }
+            "read_notifications" -> {
+                val summary = onReadNotificationsRequested?.invoke()
+                    ?: "Notification access is not enabled. Enable Notification Access in Permission Hub."
+                val ok = !summary.startsWith("Notification access is not enabled")
+                ActionExecutionOutcome(ok, ok, summary)
             }
             "device_info" -> {
                 ActionExecutionOutcome(true, true, deviceControl.getDeviceInfoSummary())
             }
-            "scroll_down" -> accessibilityController.scrollDown().toOutcome()
-            "scroll_up" -> accessibilityController.scrollUp().toOutcome()
+            "scroll_down", "scroll_forward" -> accessibilityController.scrollDown().toOutcome()
+            "scroll_up", "scroll_backward" -> accessibilityController.scrollUp().toOutcome()
+            "swipe" -> {
+                val dir = (action.value.ifBlank { action.target }).lowercase(Locale.ROOT)
+                when {
+                    dir.contains("left") -> accessibilityController.swipeLeft().toOutcome()
+                    dir.contains("right") -> accessibilityController.swipeRight().toOutcome()
+                    dir.contains("down") -> accessibilityController.swipeDown().toOutcome()
+                    else -> accessibilityController.swipeUp().toOutcome()
+                }
+            }
             "swipe_left" -> accessibilityController.swipeLeft().toOutcome()
             "swipe_right" -> accessibilityController.swipeRight().toOutcome()
             "swipe_up" -> accessibilityController.swipeUp().toOutcome()
             "swipe_down" -> accessibilityController.swipeDown().toOutcome()
-            "press_back" -> accessibilityController.pressBack().toOutcome()
-            "go_home" -> accessibilityController.navigateHome().toOutcome()
-            "open_recents" -> accessibilityController.openRecents().toOutcome()
+            "press_back", "back" -> accessibilityController.pressBack().toOutcome()
+            "go_home", "home" -> accessibilityController.navigateHome().toOutcome()
+            "open_recents", "recents" -> accessibilityController.openRecents().toOutcome()
             "open_notifications" -> accessibilityController.openNotifications().toOutcome()
             "open_quick_settings" -> accessibilityController.openQuickSettings().toOutcome()
-            "click_element" -> accessibilityController.clickElementWithRetry(action.target).toOutcome()
-            "long_press_element" -> accessibilityController.longClickElementWithRetry(action.target).toOutcome()
-            "type_text" -> accessibilityController.typeTextWithRetry(action.value.ifBlank { action.target }).toOutcome()
-            "inspect_screen_elements" -> {
+            "click_element" -> handleClickWithDynamicRecovery(action)
+            "send_chat_message" -> handleSendChatMessage(action)
+            "long_press_element", "long_click_element" ->
+                accessibilityController.longClickElementWithRetry(action.target).toOutcome()
+            "type_text", "set_text" -> handleSetTextWithRecovery(action)
+            "clear_text" -> accessibilityController.clearText(action.target).toOutcome()
+            "copy_text" -> accessibilityController.copyText(action.target).toOutcome()
+            "paste_text" -> accessibilityController.pasteText(action.target).toOutcome()
+            "select_text" -> accessibilityController.selectText(action.target).toOutcome()
+            "focus_element" -> handleFocusElement(action)
+            "press_enter" -> accessibilityController.pressEnter().toOutcome()
+            "wait_for_ui" -> {
+                val timeout = action.value.toLongOrNull()?.coerceIn(500L, 10_000L) ?: 4000L
+                val (ok, ctx) = accessibilityController.waitForForegroundOrUi(action.target, timeoutMs = timeout)
+                if (ok) {
+                    val label = ctx?.applicationName?.ifBlank { ctx.packageName } ?: action.target
+                    ActionExecutionOutcome(true, true, "UI ready for $label.")
+                } else {
+                    ActionExecutionOutcome(
+                        false,
+                        false,
+                        "Timed out waiting for \"${action.target}\" UI to appear. Verify Accessibility Service is active."
+                    )
+                }
+            }
+            "verify_action" -> {
+                val after = accessibilityController.extractScreenContext()
+                val verification = fusionEngine.verifyPostActionTransition(
+                    actionType = if (action.target.equals("Send", true)) "send_chat_message" else "click_element",
+                    target = action.target,
+                    value = action.value,
+                    before = lastPreActionContext,
+                    after = after
+                )
+                ActionExecutionOutcome(verification.verified, verification.verified, verification.reason)
+            }
+            "inspect_screen_elements", "read_screen" -> {
                 if (!accessibilityController.isConnected()) {
                     ActionExecutionOutcome(false, false, "Accessibility Service is disabled. Enable it to inspect visible screen elements.")
                 } else {
                     val tree = accessibilityController.inspectCurrentScreen()
                     val ok = tree.isNotBlank() && !tree.startsWith("No active")
-                    ActionExecutionOutcome(ok, ok, tree.take(260))
+                    ActionExecutionOutcome(ok, ok, tree.take(360))
                 }
             }
-            "analyze_screen" -> {
+            "analyze_screen", "take_screenshot" -> {
                 val (ok, note) = onAnalyzeScreenRequested(action.target.ifBlank { "Describe the current visible screen." })
                 ActionExecutionOutcome(ok, ok, note)
             }
@@ -231,6 +326,191 @@ class AndroidActionExecutorGateway(
             }
             else -> ActionExecutionOutcome(false, false, "Unsupported action type: ${action.type}")
         }
+
+        val elapsed = (System.currentTimeMillis() - stepStartMs).coerceAtLeast(1L)
+        HumeraDiagnosticsLogger.log(
+            type = DiagnosticEventType.AUTOMATION_ACTION_EXECUTED,
+            message = "${action.type}(${action.target}) -> ${if (outcome.success) "OK" else "FAIL"}",
+            metadata = mapOf(
+                "verified" to outcome.verified.toString(),
+                "elapsedMs" to elapsed.toString()
+            )
+        )
+        return outcome
+    }
+
+    private suspend fun handleOpenApp(
+        action: PlannedAction,
+        installedApps: List<InstalledAppInfo>,
+        aliases: Map<String, String>
+    ): ActionExecutionOutcome {
+        val resolution = appManager.resolveAppWithDiagnostics(action.target, installedApps, aliases)
+        if (resolution.status == AppResolutionStatus.DISABLED) {
+            return ActionExecutionOutcome(false, false, resolution.message)
+        }
+        val pkg = resolution.resolvedPackage
+        if (resolution.status != AppResolutionStatus.FOUND_LAUNCHABLE || pkg.isNullOrBlank()) {
+            return ActionExecutionOutcome(false, false, resolution.message)
+        }
+        if (!appManager.launchApp(pkg)) {
+            return ActionExecutionOutcome(false, false, "Unable to launch ${resolution.appInfo?.appName ?: pkg}.")
+        }
+        val label = resolution.appInfo?.appName ?: resolution.profile?.canonicalName ?: pkg
+        if (accessibilityController.isConnected()) {
+            val (fgOk, _) = accessibilityController.waitForForegroundOrUi(pkg, timeoutMs = 3000L)
+            if (fgOk) {
+                return ActionExecutionOutcome(true, verified = true, note = "Launched and verified $label in foreground.")
+            }
+        }
+        return ActionExecutionOutcome(true, verified = true, note = "Launched $label.")
+    }
+
+    private suspend fun handleFocusElement(action: PlannedAction): ActionExecutionOutcome {
+        val activePkg = accessibilityController.getActivePackageName()
+        val profile = AppCapabilityRegistry.findProfile(activePkg)
+        val hints = buildList {
+            if (action.target.isNotBlank()) add(action.target)
+            profile?.inputFieldHints?.let { addAll(it) }
+            addAll(listOf("Message", "Ask anything", "Search", "input"))
+        }.distinct()
+
+        for (hint in hints) {
+            val (ok, note) = accessibilityController.focusElementWithRetry(hint)
+            if (ok) return ActionExecutionOutcome(true, true, note)
+        }
+        return ActionExecutionOutcome(false, false, "Could not locate an input field to focus on the current screen.")
+    }
+
+    private suspend fun handleSetTextWithRecovery(action: PlannedAction): ActionExecutionOutcome {
+        val textValue = action.value.ifBlank { action.target }
+        val fieldHint = if (action.value.isNotBlank()) action.target else ""
+        val before = accessibilityController.extractScreenContext()
+        lastPreActionContext = before
+
+        val (ok, note) = if (fieldHint.isNotBlank()) {
+            accessibilityController.typeTextIntoFieldWithRetry(fieldHint, textValue)
+        } else {
+            accessibilityController.typeTextWithRetry(textValue)
+        }
+        if (ok) {
+            return ActionExecutionOutcome(true, true, note)
+        }
+
+        // Dynamic UI Recovery: refresh context, try profile-specific input hints, then try visual locate
+        HumeraDiagnosticsLogger.log(
+            DiagnosticEventType.AUTOMATION_RECOVERY_ATTEMPT,
+            "Recovering text input for hint=\"$fieldHint\""
+        )
+        val activePkg = accessibilityController.getActivePackageName()
+        val profile = AppCapabilityRegistry.findProfile(activePkg)
+        for (hint in profile?.inputFieldHints.orEmpty()) {
+            val (rOk, rNote) = accessibilityController.typeTextIntoFieldWithRetry(hint, textValue)
+            if (rOk) return ActionExecutionOutcome(true, true, "$rNote (recovered via $hint)")
+        }
+
+        val visualBox = onVisualLocateElement?.invoke(fieldHint.ifBlank { "Message input field" })
+        if (visualBox != null && visualBox.isValid) {
+            accessibilityController.tapBoundsCenter(visualBox, "input field")
+            delay(300L)
+            val (vOk, vNote) = accessibilityController.typeTextWithRetry(textValue)
+            if (vOk) return ActionExecutionOutcome(true, true, "$vNote (recovered via visual input tap)")
+        }
+        return ActionExecutionOutcome(false, false, note)
+    }
+
+    private suspend fun handleClickWithDynamicRecovery(action: PlannedAction): ActionExecutionOutcome {
+        val before = accessibilityController.extractScreenContext()
+        lastPreActionContext = before
+
+        // Step 1: Direct Accessibility click with retry
+        val direct = accessibilityController.clickElementWithRetry(action.target)
+        if (direct.first) {
+            return ActionExecutionOutcome(true, true, direct.second)
+        }
+
+        // Step 2: Semantic synonym + App capability hint recovery
+        val activePkg = before?.packageName?.ifBlank { accessibilityController.getActivePackageName() }.orEmpty()
+        val profile = AppCapabilityRegistry.findProfile(activePkg)
+        val expanded = buildList {
+            addAll(fusionEngine.expandSynonyms(action.target))
+            if (action.target.contains("send", true)) profile?.sendButtonHints?.let { addAll(it) }
+            if (action.target.contains("search", true)) profile?.searchButtonHints?.let { addAll(it) }
+        }.distinct()
+
+        HumeraDiagnosticsLogger.log(
+            DiagnosticEventType.AUTOMATION_RECOVERY_ATTEMPT,
+            "Trying synonym & visual recovery for click(\"${action.target}\")"
+        )
+        val synRes = accessibilityController.clickBySynonymsWithRetry(expanded)
+        if (synRes.first) {
+            return ActionExecutionOutcome(true, true, "${synRes.second} (matched via synonym recovery)")
+        }
+
+        // Step 3: Layer C Fused Snapshot check (preserve fresh Layer B visual elements for the same active package)
+        val refreshed = accessibilityController.extractScreenContext()
+        val existingFresh = fusionEngine.getFreshSnapshot()
+        val samePackageVisuals = if (existingFresh != null &&
+            (refreshed == null || refreshed.packageName.isBlank() || existingFresh.packageName == refreshed.packageName)
+        ) {
+            existingFresh.visualElements
+        } else {
+            emptyList()
+        }
+        val freshSnapshot = fusionEngine.fuse(
+            accessibilityContext = refreshed,
+            visualAnalysis = if (samePackageVisuals.isNotEmpty()) existingFresh?.visualAnalysis else null,
+            rawVisualElements = samePackageVisuals
+        )
+        val matched = fusionEngine.matchTargetElement(action.target, freshSnapshot)
+        if (matched != null && matched.bounds.isValid) {
+            val tapRes = accessibilityController.tapBoundsCenter(matched.bounds, matched.displayLabel)
+            if (tapRes.first) {
+                val srcLabel = if (matched.source == ElementMatchSource.VISUAL_COORDINATE) "visual coordinates" else "accessibility bounds"
+                return ActionExecutionOutcome(true, true, "${tapRes.second} (recovered via $srcLabel)")
+            }
+        }
+
+        // Step 4: On-demand Layer B visual localization fallback (only when Screen Vision is active & consented)
+        val visualBox = onVisualLocateElement?.invoke(action.target)
+        if (visualBox != null && visualBox.isValid) {
+            val tapRes = accessibilityController.tapBoundsCenter(visualBox, action.target)
+            if (tapRes.first) {
+                return ActionExecutionOutcome(true, true, "Tapped \"${action.target}\" via Screen Vision visual coordinates.")
+            }
+        }
+
+        return ActionExecutionOutcome(false, false, direct.second)
+    }
+
+    /**
+     * Dedicated guarded chat-message send step with [DuplicateSubmissionGuard] so retries never
+     * double-send the same prompt/message into ChatGPT, WhatsApp, or Telegram.
+     */
+    private suspend fun handleSendChatMessage(action: PlannedAction): ActionExecutionOutcome {
+        val activePkg = accessibilityController.getActivePackageName().ifBlank { "active_app" }
+        val payload = action.value.ifBlank { action.target }
+        val fingerprint = fusionEngine.duplicateSubmissionGuard.buildFingerprint(activePkg, "send_chat_message", payload)
+        if (fusionEngine.duplicateSubmissionGuard.isDuplicate(fingerprint)) {
+            return ActionExecutionOutcome(
+                success = true,
+                verified = true,
+                note = "Duplicate send prevented: this message was already submitted in $activePkg."
+            )
+        }
+
+        val clickOutcome = handleClickWithDynamicRecovery(action.copy(type = "click_element", target = action.target.ifBlank { "Send" }))
+        if (clickOutcome.success) {
+            fusionEngine.duplicateSubmissionGuard.recordCommitted(fingerprint)
+            return clickOutcome
+        }
+
+        // Fallback to IME Enter action if Send button wasn't directly clickable
+        val enterRes = accessibilityController.pressEnter()
+        if (enterRes.first) {
+            fusionEngine.duplicateSubmissionGuard.recordCommitted(fingerprint)
+            return ActionExecutionOutcome(true, true, "Submitted message via keyboard Enter action.")
+        }
+        return clickOutcome
     }
 
     private fun Pair<Boolean, String>.toOutcome(): ActionExecutionOutcome =
@@ -249,27 +529,42 @@ class TaskOrchestrator(
         accessibilityController: AccessibilityController,
         automationLogDao: AutomationLogDao,
         onOpenCameraRequested: () -> Unit,
-        onAnalyzeScreenRequested: suspend (String) -> Pair<Boolean, String>
+        onAnalyzeScreenRequested: suspend (String) -> Pair<Boolean, String>,
+        fusionEngine: ScreenContextFusionEngine = ScreenContextFusionEngine(),
+        onVisualLocateElement: (suspend (String) -> ElementBounds?)? = null,
+        onReadNotificationsRequested: (() -> String)? = null,
+        onUnlockAndResumeRequested: ((String?) -> Pair<Boolean, String>)? = null
     ) : this(
         gateway = AndroidActionExecutorGateway(
             deviceControl = deviceControl,
             appManager = appManager,
             accessibilityController = accessibilityController,
             onOpenCameraRequested = onOpenCameraRequested,
-            onAnalyzeScreenRequested = onAnalyzeScreenRequested
+            onAnalyzeScreenRequested = onAnalyzeScreenRequested,
+            fusionEngine = fusionEngine,
+            onVisualLocateElement = onVisualLocateElement,
+            onReadNotificationsRequested = onReadNotificationsRequested,
+            onUnlockAndResumeRequested = onUnlockAndResumeRequested
         ),
         logSink = RoomAutomationLogSink(automationLogDao)
     )
 
     companion object {
         val UI_DEPENDENT_TYPES: Set<String> = setOf(
-            "open_app", "search_web", "open_camera", "open_wifi_settings",
-            "open_bluetooth_settings", "open_display_settings", "open_sound_settings",
-            "open_location_settings", "open_app_settings", "open_notification_settings",
-            "scroll_down", "scroll_up", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
-            "press_back", "go_home", "open_recents", "open_notifications", "open_quick_settings",
-            "click_element", "long_press_element", "type_text", "inspect_screen_elements",
-            "analyze_screen", "send_message_draft", "make_call_confirm"
+            "open_app", "close_or_exit_app", "switch_app", "search_web", "open_camera",
+            "open_wifi_settings", "open_bluetooth_settings", "open_display_settings",
+            "open_sound_settings", "open_location_settings", "open_app_settings",
+            "open_notification_settings", "navigate_to_settings", "lock_screen", "unlock_and_resume",
+            "scroll_down", "scroll_up", "scroll_forward", "scroll_backward",
+            "swipe", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
+            "press_back", "back", "go_home", "home", "open_recents", "recents",
+            "open_notifications", "open_quick_settings",
+            "click_element", "long_press_element", "long_click_element",
+            "type_text", "set_text", "clear_text", "copy_text", "paste_text",
+            "select_text", "focus_element", "press_enter", "send_chat_message",
+            "inspect_screen_elements", "read_screen", "analyze_screen", "take_screenshot",
+            "verify_action", "wait_for_ui",
+            "send_message_draft", "make_call_confirm"
         )
 
         /**
@@ -336,7 +631,8 @@ class TaskOrchestrator(
                         step.copy(status = StepExecutionStatus.CANCELLED, resultNote = "Cancelled by user")
                     } else step
                 },
-                summaryMessage = "Execution cancelled."
+                summaryMessage = "Execution cancelled.",
+                lastActionResultNote = "Execution cancelled by user."
             )
         }
     }
@@ -348,10 +644,12 @@ class TaskOrchestrator(
         settings: HumeraSettings,
         installedApps: List<InstalledAppInfo>,
         aliases: Map<String, String>,
+        initialMetrics: AutomationLatencyMetrics? = null,
         onFinished: (String) -> Unit
     ): Job {
         cancelExecution()
         val myGeneration = runGeneration.incrementAndGet()
+        val taskStartMs = System.currentTimeMillis()
         val cappedActions = plan.actions.take(settings.maxTaskCount.coerceIn(1, 10))
 
         // Validate DAG cycles upfront so cyclic plans fail cleanly instead of hanging
@@ -370,7 +668,10 @@ class TaskOrchestrator(
                 prompt = prompt,
                 actions = failedActions,
                 isRunning = false,
-                summaryMessage = msg
+                summaryMessage = msg,
+                currentVoiceCommand = prompt,
+                lastActionResultNote = msg,
+                latencyMetrics = initialMetrics
             )
             return scope.launch {
                 logSink.record(
@@ -398,7 +699,10 @@ class TaskOrchestrator(
             prompt = prompt,
             actions = sanitizedActions,
             isRunning = true,
-            summaryMessage = "${sanitizedActions.size} task(s) queued..."
+            summaryMessage = "${sanitizedActions.size} task(s) queued...",
+            currentVoiceCommand = prompt,
+            lastActionResultNote = "Starting ${sanitizedActions.size} step(s)...",
+            latencyMetrics = initialMetrics
         )
 
         val job = scope.launch {
@@ -406,6 +710,7 @@ class TaskOrchestrator(
             val failedOrCancelledIds = mutableSetOf<String>()
             val remaining = sanitizedActions.map { it.id }.toMutableList()
             val semaphore = Semaphore(settings.maxConcurrentApiRequests.coerceIn(1, 4))
+            var totalActionExecMs = 0L
 
             try {
                 while (remaining.isNotEmpty()) {
@@ -451,6 +756,7 @@ class TaskOrchestrator(
 
                     // Bounded parallel execution for genuinely independent non-UI tasks
                     if (nonUiReady.isNotEmpty()) {
+                        val batchStart = System.currentTimeMillis()
                         val results = coroutineScope {
                             nonUiReady.map { action ->
                                 async {
@@ -462,6 +768,7 @@ class TaskOrchestrator(
                                 }
                             }.awaitAll()
                         }
+                        totalActionExecMs += (System.currentTimeMillis() - batchStart).coerceAtLeast(1L)
                         for ((id, ok) in results) {
                             if (ok) completedIds.add(id) else failedOrCancelledIds.add(id)
                             remaining.remove(id)
@@ -470,9 +777,11 @@ class TaskOrchestrator(
 
                     // Strict sequential execution for UI-dependent screen actions
                     for (uiAction in uiReady) {
+                        val uiStart = System.currentTimeMillis()
                         val ok = runSingleActionWithPolicy(
                             myGeneration, uiAction, settings, installedApps, aliases
                         )
+                        totalActionExecMs += (System.currentTimeMillis() - uiStart).coerceAtLeast(1L)
                         if (ok) completedIds.add(uiAction.id) else failedOrCancelledIds.add(uiAction.id)
                         remaining.remove(uiAction.id)
                         if (remaining.isNotEmpty() && uiStepSettleDelayMs > 0L) {
@@ -482,6 +791,21 @@ class TaskOrchestrator(
                 }
 
                 if (runGeneration.get() != myGeneration) return@launch
+
+                val totalMs = (System.currentTimeMillis() - taskStartMs).coerceAtLeast(1L)
+                val finalMetrics = (initialMetrics ?: AutomationLatencyMetrics()).copy(
+                    actionExecutionMs = totalActionExecMs,
+                    totalTaskCompletionMs = totalMs,
+                    recordedAtMs = System.currentTimeMillis()
+                )
+                HumeraDiagnosticsLogger.log(
+                    type = DiagnosticEventType.LATENCY_METRIC,
+                    message = "Task completed in ${totalMs}ms",
+                    metadata = mapOf(
+                        "actionExecMs" to totalActionExecMs.toString(),
+                        "steps" to sanitizedActions.size.toString()
+                    )
+                )
 
                 val finalState = _executionState.value
                 val summary = buildString {
@@ -494,7 +818,14 @@ class TaskOrchestrator(
                         append(" $cancelledCount declined/cancelled.")
                     }
                 }
-                _executionState.update { it.copy(isRunning = false, pendingConfirmation = null, summaryMessage = summary) }
+                _executionState.update {
+                    it.copy(
+                        isRunning = false,
+                        pendingConfirmation = null,
+                        summaryMessage = summary,
+                        latencyMetrics = finalMetrics
+                    )
+                }
 
                 val statusLabel = when {
                     finalState.completedCount == finalState.totalCount -> "COMPLETED"
@@ -533,7 +864,14 @@ class TaskOrchestrator(
                 Log.e(TAG, "Orchestrator error", e)
                 val msg = e.localizedMessage ?: "Automation error."
                 if (runGeneration.get() == myGeneration) {
-                    _executionState.update { it.copy(isRunning = false, pendingConfirmation = null, summaryMessage = msg) }
+                    _executionState.update {
+                        it.copy(
+                            isRunning = false,
+                            pendingConfirmation = null,
+                            summaryMessage = msg,
+                            lastActionResultNote = msg
+                        )
+                    }
                 }
                 onFinished(msg)
             }
@@ -603,8 +941,8 @@ class TaskOrchestrator(
                 }
                 val backoffMs = (baseRetryBackoffMs * (1 shl (attempt - 1))).coerceAtMost(2500L)
                 if (backoffMs > 0L) delay(backoffMs)
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 val errMsg = "Step timed out after ${settings.actionTimeoutSeconds.coerceIn(1, 60)}s."
                 if (attempt == maxAttempts) {
                     updateStep(generation, action.id, StepExecutionStatus.FAILED, errMsg)
@@ -640,7 +978,8 @@ class TaskOrchestrator(
                             errorMessage = if (status == StepExecutionStatus.FAILED) note else ""
                         )
                     } else step
-                }
+                },
+                lastActionResultNote = note
             )
         }
     }

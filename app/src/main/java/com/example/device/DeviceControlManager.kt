@@ -2,6 +2,8 @@ package com.example.device
 
 import android.app.ActivityManager
 import android.app.KeyguardManager
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -19,10 +21,18 @@ import android.os.StatFs
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import com.example.MainActivity
+import com.example.accessibility.controller.AccessibilityController
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
 import com.example.domain.models.DeviceTelemetry
+import com.example.service.HumeraForegroundService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private const val TAG = "DeviceControlManager"
 
@@ -32,6 +42,8 @@ class DeviceControlManager(private val context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+    private val devicePolicyManager = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+    private val adminComponent = ComponentName(context, HumeraDeviceAdminReceiver::class.java)
 
     private var flashlightOn = false
 
@@ -128,10 +140,134 @@ class DeviceControlManager(private val context: Context) {
         val ramStr = if (am != null) {
             am.getMemoryInfo(memInfo)
             val totalRamGb = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
-            String.format("%.1f GB RAM", totalRamGb)
+            String.format(Locale.US, "%.1f GB RAM", totalRamGb)
         } else "RAM unavailable"
         return "${t.deviceModelLabel} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • $ramStr • " +
-            String.format("%.1f/%.1f GB storage • Battery %d%%", t.availableStorageGb, t.totalStorageGb, t.batteryLevel)
+            String.format(Locale.US, "%.1f/%.1f GB storage • Battery %d%%", t.availableStorageGb, t.totalStorageGb, t.batteryLevel)
+    }
+
+    fun isDeviceLocked(): Boolean = keyguardManager.isKeyguardLocked
+
+    fun isDeviceAdminActive(): Boolean {
+        return try {
+            devicePolicyManager?.isAdminActive(adminComponent) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun createActivateDeviceAdminIntent(): Intent {
+        return Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+            putExtra(
+                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Optional fallback so Humera can lock your screen by voice if Accessibility lock is unavailable. Humera only requests force-lock permission."
+            )
+        }
+    }
+
+    fun deactivateDeviceAdmin(): Boolean {
+        return try {
+            if (isDeviceAdminActive()) {
+                devicePolicyManager?.removeActiveAdmin(adminComponent)
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Supported Android screen lock:
+     * 1. Preferred: AccessibilityService.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) on API 28+.
+     * 2. Optional fallback: DevicePolicyManager.lockNow() ONLY when user explicitly activated Device Admin.
+     * 3. Otherwise: returns an honest failure with exact Settings guidance (never fakes success).
+     */
+    fun lockDevice(accessibilityController: AccessibilityController): Pair<Boolean, String> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && accessibilityController.isConnected()) {
+            val (ok, note) = accessibilityController.lockScreenGlobal()
+            if (ok) {
+                refreshTelemetry()
+                HumeraDiagnosticsLogger.log(
+                    DiagnosticEventType.DEVICE_LOCK_RESULT,
+                    "Locked device via Accessibility GLOBAL_ACTION_LOCK_SCREEN",
+                    metadata = mapOf("method" to "accessibility", "keyguardLocked" to isDeviceLocked().toString())
+                )
+                return true to "Phone locked via Android Accessibility Service."
+            }
+            HumeraDiagnosticsLogger.log(
+                DiagnosticEventType.DEVICE_LOCK_RESULT,
+                "Accessibility lock attempt did not lock ($note); checking optional Device Admin fallback"
+            )
+        }
+
+        if (isDeviceAdminActive()) {
+            return try {
+                devicePolicyManager?.lockNow()
+                refreshTelemetry()
+                HumeraDiagnosticsLogger.log(
+                    DiagnosticEventType.DEVICE_LOCK_RESULT,
+                    "Locked device via optional DevicePolicyManager.lockNow()",
+                    metadata = mapOf("method" to "device_admin", "keyguardLocked" to isDeviceLocked().toString())
+                )
+                true to "Phone locked via optional Device Admin lock."
+            } catch (e: SecurityException) {
+                HumeraDiagnosticsLogger.log(
+                    DiagnosticEventType.DEVICE_LOCK_RESULT,
+                    "Device Admin lock denied: ${e.localizedMessage}"
+                )
+                false to "Device Admin lock permission was revoked or denied by Android."
+            }
+        }
+
+        val guidance = "Cannot lock phone yet. Enable Humera Accessibility Service (recommended) or optional Device Admin Lock in Settings -> Screen Vision & Device Lock."
+        HumeraDiagnosticsLogger.log(
+            DiagnosticEventType.DEVICE_LOCK_RESULT,
+            "Phone lock unavailable: neither Accessibility Service nor optional Device Admin is active"
+        )
+        return false to guidance
+    }
+
+    /**
+     * Launches MainActivity to invoke Android's native `KeyguardManager.requestDismissKeyguard(...)`.
+     * Android itself handles PIN, pattern, password, or biometric verification.
+     */
+    fun launchNativeUnlockPrompt(): Pair<Boolean, String> {
+        if (!isDeviceLocked()) {
+            return true to "Your phone is already unlocked."
+        }
+        return try {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(HumeraForegroundService.EXTRA_REQUEST_UNLOCK, true)
+            }
+            context.startActivity(intent)
+            HumeraDiagnosticsLogger.log(
+                DiagnosticEventType.KEYGUARD_UNLOCK_EVENT,
+                "Launched MainActivity for native KeyguardManager.requestDismissKeyguard()"
+            )
+            true to "Opened Android unlock prompt. Authenticate with your PIN, pattern, or biometrics."
+        } catch (e: Exception) {
+            false to "Unable to open Android unlock prompt from background (${e.localizedMessage ?: "OS restriction"}). Please unlock your device directly."
+        }
+    }
+
+    fun getCurrentTimeDateSummary(nowMs: Long = System.currentTimeMillis()): String {
+        val date = Date(nowMs)
+        val timeFmt = SimpleDateFormat("h:mm a", Locale.getDefault())
+        val dateFmt = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault())
+        return "It is ${timeFmt.format(date)} on ${dateFmt.format(date)}."
+    }
+
+    fun getNetworkStatusSummary(): String {
+        val t = refreshTelemetry()
+        return if (t.isOnline) {
+            "Connected to the internet via ${t.networkStatus}."
+        } else {
+            "Your device is currently offline (no active internet connection)."
+        }
     }
 
     fun setMediaVolumePercent(percent: Int): String {
