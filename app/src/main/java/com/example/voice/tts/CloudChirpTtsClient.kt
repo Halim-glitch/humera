@@ -288,7 +288,7 @@ class CloudChirpTtsClient(
                 VoiceProfile(
                     id = name,
                     displayName = friendlyShort,
-                    provider = TtsProviderType.CLOUD_CHIRP3_HD,
+                    provider = TtsProviderType.PREMIUM_NEURAL_VOICE,
                     gender = gender,
                     localeTag = primaryLang,
                     languageLabel = VoiceLanguageDetector.languageLabelFor(primaryLang),

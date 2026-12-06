@@ -13,6 +13,9 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.DiagnosticSeverity
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
 import com.example.domain.models.HumeraSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -21,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,19 +42,23 @@ data class VoiceSelectionDecision(
     val resolvedProvider: TtsProviderType,
     val targetLanguageTag: String,
     val fallbackNotice: String?,
-    val isLanguageSupported: Boolean
+    val isLanguageSupported: Boolean,
+    val offerLocalFallbackSwitch: Boolean = false
 )
 
 /**
  * Pure, deterministic voice selection engine (tested directly in JVM unit tests).
  *
- * Rules enforced:
- * 1. Defaults to the highest-quality natural Female voice matching the requested language.
- * 2. Honors explicit Female/Male toggle and explicit voice ID if still available & matching language.
- * 3. Invalid/missing voice ID gracefully falls back to best matching available voice.
- * 4. NEVER silently selects an English voice to read Hindi (hi-IN) or Bengali (bn-IN) text —
- *    instead flags `isLanguageSupported = false` with an actionable fallbackNotice!
- * 5. Never pretends Cloud Chirp 3 HD is active if proxy is unconfigured, offline, or returned no voices.
+ * Strict Two-Mode Rules enforced:
+ * 1. PREMIUM_NEURAL_VOICE (Google Cloud Chirp 3 HD via HTTPS backend proxy):
+ *    - NEVER silently falls back to robotic Android TTS!
+ *    - When unconfigured, offline, or missing voices, returns `isLanguageSupported = false`,
+ *      `offerLocalFallbackSwitch = true`, and an explicit actionable error so the user can choose
+ *      one-tap "Switch to Local Device Voice".
+ * 2. LOCAL_DEVICE_VOICE (Android System TTS):
+ *    - Defaults to highest-quality natural Female voice matching the requested language.
+ *    - NEVER silently selects an English voice to read Hindi (hi-IN) or Bengali (bn-IN) text.
+ *    - Never fabricates gender metadata for Android voices that do not expose it.
  */
 object VoiceCatalogSelector {
 
@@ -67,61 +75,81 @@ object VoiceCatalogSelector {
     ): VoiceSelectionDecision {
         val targetLang = VoiceLanguageDetector.normalizeBcp47(targetLanguageTag)
         val langPrefix = targetLang.substringBefore('-').lowercase(Locale.ROOT)
-        val cloudUsable = isCloudConfigured && isOnline && cloudVoices.isNotEmpty()
+        val langLabel = VoiceLanguageDetector.languageLabelFor(targetLang)
 
-        val tryCloudFirst = when (preferredProvider) {
-            TtsProviderType.CLOUD_CHIRP3_HD -> true
-            TtsProviderType.AUTO_NEURAL_WITH_FALLBACK -> cloudUsable
-            TtsProviderType.ANDROID_SYSTEM_TTS -> false
-        }
+        if (preferredProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) {
+            if (!isCloudConfigured) {
+                return VoiceSelectionDecision(
+                    selectedVoice = null,
+                    resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
+                    targetLanguageTag = targetLang,
+                    fallbackNotice = "Premium Neural Voice requires your HTTPS Chirp 3 HD proxy URL. Configure it in Voice Studio or switch to Local Device Voice.",
+                    isLanguageSupported = false,
+                    offerLocalFallbackSwitch = true
+                )
+            }
+            if (!isOnline) {
+                return VoiceSelectionDecision(
+                    selectedVoice = null,
+                    resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
+                    targetLanguageTag = targetLang,
+                    fallbackNotice = "Device is offline — Premium Neural Voice cannot reach your HTTPS proxy. Switch to Local Device Voice for offline speech.",
+                    isLanguageSupported = false,
+                    offerLocalFallbackSwitch = true
+                )
+            }
+            if (cloudVoices.isEmpty()) {
+                return VoiceSelectionDecision(
+                    selectedVoice = null,
+                    resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
+                    targetLanguageTag = targetLang,
+                    fallbackNotice = "No Chirp 3 HD voices loaded from your HTTPS proxy. Tap 'Save & Load Chirp 3 HD Voices' or switch to Local Device Voice.",
+                    isLanguageSupported = false,
+                    offerLocalFallbackSwitch = true
+                )
+            }
 
-        // 1. Try Cloud Chirp 3 HD voices if requested and available
-        if (tryCloudFirst && cloudUsable) {
             val cloudMatch = pickFromPool(cloudVoices, preferredVoiceId, preferredGender, targetLang, langPrefix)
             if (cloudMatch != null) {
                 return VoiceSelectionDecision(
                     selectedVoice = cloudMatch,
-                    resolvedProvider = TtsProviderType.CLOUD_CHIRP3_HD,
+                    resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
                     targetLanguageTag = targetLang,
                     fallbackNotice = null,
-                    isLanguageSupported = true
+                    isLanguageSupported = true,
+                    offerLocalFallbackSwitch = false
                 )
             }
-        }
-
-        // 2. Determine honest notice if Cloud was requested but unavailable
-        val cloudFallbackReason = when {
-            preferredProvider == TtsProviderType.CLOUD_CHIRP3_HD && !isCloudConfigured ->
-                "Cloud Chirp 3 HD backend proxy is not configured. Falling back to local Android TTS."
-            preferredProvider == TtsProviderType.CLOUD_CHIRP3_HD && !isOnline ->
-                "Device is offline. Falling back to local Android TTS."
-            preferredProvider == TtsProviderType.CLOUD_CHIRP3_HD && cloudVoices.isEmpty() ->
-                "No Cloud Chirp 3 HD voices loaded from proxy. Falling back to local Android TTS."
-            else -> null
-        }
-
-        // 3. Pick best matching local Android TTS voice strictly matching the target language
-        val localMatch = pickFromPool(localVoices, preferredVoiceId, preferredGender, targetLang, langPrefix)
-        if (localMatch != null) {
-            val notice = buildList {
-                if (cloudFallbackReason != null) add(cloudFallbackReason)
-                if (preferredVoiceId.isNotBlank() && localMatch.id != preferredVoiceId &&
-                    cloudVoices.none { it.id == preferredVoiceId }
-                ) {
-                    add("Saved voice \"$preferredVoiceId\" is unavailable; using ${localMatch.displayName}.")
-                }
-            }.joinToString(" ").ifBlank { null }
 
             return VoiceSelectionDecision(
-                selectedVoice = localMatch,
-                resolvedProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+                selectedVoice = null,
+                resolvedProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
                 targetLanguageTag = targetLang,
-                fallbackNotice = notice,
-                isLanguageSupported = true
+                fallbackNotice = "No Chirp 3 HD voice for $langLabel was returned by your HTTPS proxy. Switch to Local Device Voice or add $langLabel voices to your proxy.",
+                isLanguageSupported = false,
+                offerLocalFallbackSwitch = true
             )
         }
 
-        // 4. Local voice list empty or doesn't expose individual Voice objects, check isLanguageAvailable
+        // LOCAL_DEVICE_VOICE path
+        val localMatch = pickFromPool(localVoices, preferredVoiceId, preferredGender, targetLang, langPrefix)
+        if (localMatch != null) {
+            val notice = if (preferredVoiceId.isNotBlank() && localMatch.id != preferredVoiceId &&
+                cloudVoices.none { it.id == preferredVoiceId }
+            ) {
+                "Saved voice \"$preferredVoiceId\" is unavailable locally; using ${localMatch.displayName}."
+            } else null
+
+            return VoiceSelectionDecision(
+                selectedVoice = localMatch,
+                resolvedProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
+                targetLanguageTag = targetLang,
+                fallbackNotice = notice,
+                isLanguageSupported = true,
+                offerLocalFallbackSwitch = false
+            )
+        }
+
         val explicitlySupported = localLanguageSupportMap[targetLang]
             ?: localLanguageSupportMap[langPrefix]
             ?: false
@@ -129,26 +157,22 @@ object VoiceCatalogSelector {
         if (explicitlySupported) {
             return VoiceSelectionDecision(
                 selectedVoice = null,
-                resolvedProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+                resolvedProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
                 targetLanguageTag = targetLang,
-                fallbackNotice = cloudFallbackReason,
-                isLanguageSupported = true
+                fallbackNotice = null,
+                isLanguageSupported = true,
+                offerLocalFallbackSwitch = false
             )
         }
 
-        // 5. Never silently read Hindi or Bengali with an English voice!
-        val langLabel = VoiceLanguageDetector.languageLabelFor(targetLang)
-        val missingMsg = buildString {
-            if (cloudFallbackReason != null) append("$cloudFallbackReason ")
-            append("No installed $langLabel voice pack found on this device. Install the $langLabel Android TTS voice pack or configure the Chirp 3 HD proxy to speak $langLabel naturally.")
-        }
-
+        // Never silently read Hindi or Bengali with an English voice!
         return VoiceSelectionDecision(
             selectedVoice = null,
-            resolvedProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            resolvedProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
             targetLanguageTag = targetLang,
-            fallbackNotice = missingMsg,
-            isLanguageSupported = false
+            fallbackNotice = "No installed $langLabel voice pack found on this device. Install the $langLabel Android TTS voice pack or configure Premium Neural Voice.",
+            isLanguageSupported = false,
+            offerLocalFallbackSwitch = false
         )
     }
 
@@ -168,19 +192,16 @@ object VoiceCatalogSelector {
         }
         if (languageMatches.isEmpty()) return null
 
-        // Exact voice ID match within matching language
         if (preferredVoiceId.isNotBlank()) {
             languageMatches.firstOrNull { it.id == preferredVoiceId }?.let { return it }
         }
 
-        // Score candidates: exact locale > gender match > quality tier > offline preference for local
         return languageMatches.sortedWith(
             compareByDescending<VoiceProfile> {
                 VoiceLanguageDetector.normalizeBcp47(it.localeTag).equals(targetLang, ignoreCase = true)
             }.thenByDescending {
                 it.gender == preferredGender
             }.thenByDescending {
-                // Default preference: Female if requested gender wasn't found
                 it.gender == VoiceGender.FEMALE
             }.thenByDescending {
                 it.qualityTier.rank
@@ -221,9 +242,11 @@ interface SpeechOutputEngine {
 
 /**
  * Production provider-based speech output controller supporting:
- * - Google Cloud Text-to-Speech Chirp 3 HD via configurable HTTPS backend proxy (streamed via AudioTrack)
- * - Upgraded Local Android System TTS with real Voice enumeration, quality/gender selection,
- *   HI/BN/EN voice availability checks, sentence-level chunked playback, AudioFocus, and instant barge-in.
+ * 1. PREMIUM_NEURAL_VOICE: Google Cloud Chirp 3 HD via user's HTTPS proxy with sentence-level
+ *    concurrent prefetching, reusable single AudioTrack per turn, TTFA + latency metrics, and
+ *    ZERO silent fallback to robotic Android TTS.
+ * 2. LOCAL_DEVICE_VOICE: On-device Android System TTS with honest voice/gender inspection,
+ *    HI/BN/EN pack availability verification, AudioFocus, and immediate barge-in interruption.
  */
 class HumeraSpeechOutputController(
     private val context: Context,
@@ -236,7 +259,8 @@ class HumeraSpeechOutputController(
 
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
-    @Volatile private var activeAudioTrack: AudioTrack? = null
+    @Volatile private var reusableAudioTrack: AudioTrack? = null
+    @Volatile private var reusableTrackSampleRate: Int = 0
     private var activeSpeakJob: Job? = null
     private val sessionToken = AtomicInteger(0)
 
@@ -372,7 +396,7 @@ class HumeraSpeechOutputController(
             rebuildCombinedVoices()
 
             val defaultPick = VoiceCatalogSelector.selectBestVoice(
-                preferredProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+                preferredProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
                 preferredVoiceId = "",
                 preferredGender = VoiceGender.FEMALE,
                 targetLanguageTag = "en-IN",
@@ -388,7 +412,7 @@ class HumeraSpeechOutputController(
                 activeVoiceId = defaultPick.selectedVoice?.id.orEmpty(),
                 activeVoiceName = defaultPick.selectedVoice?.displayName
                     ?: "Android Default (${defaultPkg.substringAfterLast('.').ifBlank { "System TTS" }})",
-                activeVoiceGender = defaultPick.selectedVoice?.gender ?: VoiceGender.FEMALE,
+                activeVoiceGender = defaultPick.selectedVoice?.gender ?: VoiceGender.UNKNOWN,
                 activeQualityTier = defaultPick.selectedVoice?.qualityTier ?: VoiceQualityTier.SYSTEM_STANDARD,
                 activeCapabilities = defaultPick.selectedVoice?.capabilities ?: VoiceCapabilities.ANDROID_LOCAL,
                 missingLanguagePacks = missingPacks,
@@ -406,7 +430,14 @@ class HumeraSpeechOutputController(
         rebuildCombinedVoices()
         _runtimeStatus.value = _runtimeStatus.value.copy(
             cloudProxyState = result.state,
-            fallbackNotice = if (result.state != CloudTtsProxyState.READY && proxyBaseUrl.isNotBlank()) result.message else null
+            fallbackNotice = if (result.state != CloudTtsProxyState.READY && proxyBaseUrl.isNotBlank()) result.message else null,
+            offerLocalFallbackSwitch = result.state != CloudTtsProxyState.READY &&
+                _runtimeStatus.value.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE
+        )
+        HumeraDiagnosticsLogger.log(
+            type = DiagnosticEventType.CLOUD_TTS_RESULT,
+            message = "Cloud voice catalog refresh: ${result.state.name}",
+            metadata = mapOf("voiceCount" to result.voices.size.toString(), "state" to result.state.name)
         )
         return result
     }
@@ -474,7 +505,8 @@ class HumeraSpeechOutputController(
                 resolvedProvider = voice.provider,
                 targetLanguageTag = normalizedLang,
                 fallbackNotice = null,
-                isLanguageSupported = true
+                isLanguageSupported = true,
+                offerLocalFallbackSwitch = false
             )
         } else {
             VoiceCatalogSelector.selectBestVoice(
@@ -508,30 +540,69 @@ class HumeraSpeechOutputController(
     ) {
         interruptImmediately()
         val myToken = sessionToken.incrementAndGet()
+        val turnStartMs = System.currentTimeMillis()
 
         val selectedVoice = decision.selectedVoice
+        HumeraDiagnosticsLogger.log(
+            type = DiagnosticEventType.TTS_PROVIDER_SELECTED,
+            message = "Selected ${decision.resolvedProvider.id} (${decision.targetLanguageTag})",
+            metadata = mapOf(
+                "provider" to decision.resolvedProvider.id,
+                "voiceId" to selectedVoice?.id.orEmpty().ifBlank { "none" },
+                "supported" to decision.isLanguageSupported.toString(),
+                "chunks" to chunks.size.toString()
+            )
+        )
+
         _runtimeStatus.value = _runtimeStatus.value.copy(
             activeProvider = decision.resolvedProvider,
             activeVoiceId = selectedVoice?.id.orEmpty(),
             activeVoiceName = selectedVoice?.displayName
-                ?: "Local Android TTS (${VoiceLanguageDetector.languageLabelFor(decision.targetLanguageTag)})",
-            activeVoiceGender = selectedVoice?.gender ?: VoiceGender.fromId(settings.selectedVoiceGender),
+                ?: if (decision.resolvedProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) {
+                    "Premium Neural Voice (Unavailable)"
+                } else {
+                    "Local Device Voice (${VoiceLanguageDetector.languageLabelFor(decision.targetLanguageTag)})"
+                },
+            activeVoiceGender = selectedVoice?.gender ?: VoiceGender.UNKNOWN,
             activeLanguageTag = decision.targetLanguageTag,
-            activeQualityTier = selectedVoice?.qualityTier ?: VoiceQualityTier.SYSTEM_STANDARD,
-            activeCapabilities = selectedVoice?.capabilities ?: VoiceCapabilities.ANDROID_LOCAL,
+            activeQualityTier = selectedVoice?.qualityTier
+                ?: if (decision.resolvedProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) {
+                    VoiceQualityTier.UNAVAILABLE
+                } else {
+                    VoiceQualityTier.SYSTEM_STANDARD
+                },
+            activeCapabilities = selectedVoice?.capabilities
+                ?: if (decision.resolvedProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) {
+                    VoiceCapabilities.CHIRP3_HD
+                } else {
+                    VoiceCapabilities.ANDROID_LOCAL
+                },
             fallbackNotice = decision.fallbackNotice,
+            offerLocalFallbackSwitch = decision.offerLocalFallbackSwitch,
             isPreviewing = isPreview,
-            lastError = null
+            lastError = if (!decision.isLanguageSupported) decision.fallbackNotice else null
         )
 
-        // Never silently read Hindi/Bengali with an English voice when unsupported!
-        if (!decision.isLanguageSupported && decision.resolvedProvider == TtsProviderType.ANDROID_SYSTEM_TTS) {
+        // STRICT MODE GUARD: Never silently fall back from PREMIUM_NEURAL_VOICE to Android TTS,
+        // and never silently read unsupported Hindi/Bengali with an English local voice!
+        if (!decision.isLanguageSupported ||
+            (decision.resolvedProvider == TtsProviderType.PREMIUM_NEURAL_VOICE && selectedVoice == null)
+        ) {
+            val err = decision.fallbackNotice ?: "Selected voice provider is unavailable."
             _isSpeaking.value = false
             _audioLevel.value = 0f
             _runtimeStatus.value = _runtimeStatus.value.copy(
                 isSpeaking = false,
                 isPreviewing = false,
-                fallbackNotice = decision.fallbackNotice
+                lastError = err,
+                offerLocalFallbackSwitch = decision.offerLocalFallbackSwitch,
+                lastMetrics = VoiceLatencyMetrics(
+                    actualProviderUsed = decision.resolvedProvider.id,
+                    actualVoiceUsed = selectedVoice?.id.orEmpty(),
+                    chunkCount = chunks.size,
+                    playbackSucceeded = false,
+                    errorMessage = err
+                )
             )
             onComplete?.invoke()
             return
@@ -541,63 +612,163 @@ class HumeraSpeechOutputController(
             requestAudioFocus()
             _isSpeaking.value = true
             _runtimeStatus.value = _runtimeStatus.value.copy(isSpeaking = true, isPreviewing = isPreview)
-            try {
-                for (chunk in chunks) {
-                    if (!isActive || sessionToken.get() != myToken) break
+            HumeraDiagnosticsLogger.log(
+                DiagnosticEventType.PLAYBACK_STARTED,
+                "Speech playback started (${decision.resolvedProvider.id}, ${chunks.size} chunk(s))"
+            )
 
-                    val cloudSucceeded = if (decision.resolvedProvider == TtsProviderType.CLOUD_CHIRP3_HD &&
-                        selectedVoice != null &&
-                        settings.cloudTtsProxyUrl.isNotBlank()
-                    ) {
-                        val synthRes = cloudClient.synthesize(
-                            proxyBaseUrl = settings.cloudTtsProxyUrl,
-                            authToken = settings.cloudTtsAuthToken,
-                            text = chunk,
-                            voiceName = selectedVoice.id,
-                            languageCode = decision.targetLanguageTag,
-                            capabilities = selectedVoice.capabilities,
-                            speakingRate = settings.speakingSpeed
-                        )
-                        val audio = synthRes.getOrNull()
-                        if (audio != null && sessionToken.get() == myToken) {
-                            playPcm16Audio(audio.pcm16Bytes, audio.sampleRateHertz, settings.speakingVolume, myToken)
-                            true
-                        } else {
-                            val err = synthRes.exceptionOrNull()?.localizedMessage ?: "Cloud synthesis failed"
-                            Log.w(TAG, "Cloud Chirp 3 HD failed, falling back to local Android TTS: $err")
-                            _runtimeStatus.value = _runtimeStatus.value.copy(
-                                activeProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
-                                cloudProxyState = CloudTtsProxyState.ERROR,
-                                fallbackNotice = "Cloud neural voice failed ($err). Switched cleanly to local Android TTS."
-                            )
-                            false
+            var ttfaMs: Long? = null
+            var totalSynthMs = 0L
+            var sampleRateUsed: Int? = null
+            var succeeded = false
+            var failureReason: String? = null
+            var wasInterrupted = false
+
+            try {
+                if (decision.resolvedProvider == TtsProviderType.PREMIUM_NEURAL_VOICE && selectedVoice != null) {
+                    // Concurrent bounded prefetch channel (prefetch chunk N+1 while chunk N plays)
+                    val prefetchChannel = Channel<Result<CloudTtsAudioResult>>(capacity = 2)
+                    val producerJob = launch(Dispatchers.IO) {
+                        try {
+                            for (chunk in chunks) {
+                                if (!isActive || sessionToken.get() != myToken) break
+                                val synthRes = cloudClient.synthesize(
+                                    proxyBaseUrl = settings.cloudTtsProxyUrl,
+                                    authToken = settings.cloudTtsAuthToken,
+                                    text = chunk,
+                                    voiceName = selectedVoice.id,
+                                    languageCode = decision.targetLanguageTag,
+                                    capabilities = selectedVoice.capabilities,
+                                    speakingRate = settings.speakingSpeed
+                                )
+                                prefetchChannel.send(synthRes)
+                                if (synthRes.isFailure) break
+                            }
+                        } finally {
+                            prefetchChannel.close()
                         }
-                    } else {
-                        false
                     }
 
-                    if (!cloudSucceeded && isActive && sessionToken.get() == myToken) {
-                        speakChunkWithAndroidTts(
+                    try {
+                        var playedAny = false
+                        for (synthRes in prefetchChannel) {
+                            if (!isActive || sessionToken.get() != myToken) {
+                                wasInterrupted = true
+                                break
+                            }
+                            val audio = synthRes.getOrNull()
+                            if (audio == null) {
+                                val err = synthRes.exceptionOrNull()?.localizedMessage
+                                    ?: "Premium Neural Voice synthesis failed."
+                                failureReason = "Premium Neural Voice error: $err. Tap 'Switch to Local Device Voice' if you want offline device TTS."
+                                Log.w(TAG, "Strict Premium Neural Voice failure (no silent fallback): $err")
+                                HumeraDiagnosticsLogger.log(
+                                    type = DiagnosticEventType.CLOUD_TTS_RESULT,
+                                    message = "Cloud Chirp 3 HD synthesis failed (strict mode — no silent fallback)",
+                                    severity = DiagnosticSeverity.ERROR,
+                                    metadata = mapOf("error" to err)
+                                )
+                                _runtimeStatus.value = _runtimeStatus.value.copy(
+                                    activeQualityTier = VoiceQualityTier.UNAVAILABLE,
+                                    cloudProxyState = CloudTtsProxyState.ERROR,
+                                    fallbackNotice = failureReason,
+                                    offerLocalFallbackSwitch = true,
+                                    lastError = failureReason
+                                )
+                                producerJob.cancel()
+                                break
+                            }
+
+                            totalSynthMs += audio.latencyMs
+                            sampleRateUsed = audio.sampleRateHertz
+                            if (ttfaMs == null) {
+                                ttfaMs = (System.currentTimeMillis() - turnStartMs).coerceAtLeast(1L)
+                            }
+                            HumeraDiagnosticsLogger.log(
+                                type = DiagnosticEventType.CLOUD_TTS_RESULT,
+                                message = "Synthesized Chirp 3 HD chunk",
+                                metadata = mapOf(
+                                    "voice" to audio.voiceIdUsed,
+                                    "sampleRate" to audio.sampleRateHertz.toString(),
+                                    "latencyMs" to audio.latencyMs.toString()
+                                )
+                            )
+                            playPcm16WithReusableTrack(
+                                pcmBytes = audio.pcm16Bytes,
+                                sampleRateHertz = audio.sampleRateHertz,
+                                volume = settings.speakingVolume,
+                                token = myToken
+                            )
+                            playedAny = true
+                        }
+                        succeeded = playedAny && failureReason == null && !wasInterrupted
+                    } finally {
+                        producerJob.cancel()
+                        stopAndReleaseReusableTrack(drain = succeeded && !wasInterrupted)
+                    }
+                } else {
+                    // LOCAL_DEVICE_VOICE path
+                    var playedAll = true
+                    for (chunk in chunks) {
+                        if (!isActive || sessionToken.get() != myToken) {
+                            wasInterrupted = true
+                            playedAll = false
+                            break
+                        }
+                        if (ttfaMs == null) {
+                            ttfaMs = (System.currentTimeMillis() - turnStartMs).coerceAtLeast(1L)
+                        }
+                        val ok = speakChunkWithAndroidTts(
                             chunk = chunk,
-                            preferredVoice = if (selectedVoice?.provider == TtsProviderType.ANDROID_SYSTEM_TTS) selectedVoice else null,
+                            preferredVoice = selectedVoice,
                             languageTag = decision.targetLanguageTag,
                             settings = settings,
                             token = myToken
                         )
+                        if (!ok) {
+                            playedAll = false
+                            failureReason = _runtimeStatus.value.lastError ?: "Local Android TTS utterance failed."
+                            break
+                        }
                     }
+                    succeeded = playedAll && !wasInterrupted
                 }
             } catch (e: CancellationException) {
+                wasInterrupted = true
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Speech playback failed", e)
-                _runtimeStatus.value = _runtimeStatus.value.copy(
-                    lastError = "Speech error: ${e.localizedMessage ?: "playback failed"}"
-                )
+                failureReason = "Speech error: ${e.localizedMessage ?: "playback failed"}"
+                _runtimeStatus.value = _runtimeStatus.value.copy(lastError = failureReason)
             } finally {
+                val metrics = VoiceLatencyMetrics(
+                    timeToFirstAudioMs = ttfaMs,
+                    totalSynthesisLatencyMs = if (totalSynthMs > 0L) totalSynthMs else ttfaMs,
+                    actualProviderUsed = decision.resolvedProvider.id,
+                    actualVoiceUsed = selectedVoice?.id.orEmpty().ifBlank { "system_default" },
+                    sampleRateHertz = sampleRateUsed,
+                    chunkCount = chunks.size,
+                    playbackSucceeded = succeeded,
+                    interrupted = wasInterrupted,
+                    errorMessage = failureReason
+                )
+                HumeraDiagnosticsLogger.log(
+                    type = DiagnosticEventType.PLAYBACK_COMPLETED,
+                    message = if (succeeded) "Speech playback completed" else "Speech playback ended (succeeded=$succeeded, interrupted=$wasInterrupted)",
+                    metadata = mapOf(
+                        "provider" to metrics.actualProviderUsed,
+                        "ttfaMs" to (metrics.timeToFirstAudioMs?.toString() ?: "n/a"),
+                        "totalSynthMs" to (metrics.totalSynthesisLatencyMs?.toString() ?: "n/a")
+                    )
+                )
                 if (sessionToken.get() == myToken) {
                     _isSpeaking.value = false
                     _audioLevel.value = 0f
-                    _runtimeStatus.value = _runtimeStatus.value.copy(isSpeaking = false, isPreviewing = false)
+                    _runtimeStatus.value = _runtimeStatus.value.copy(
+                        isSpeaking = false,
+                        isPreviewing = false,
+                        lastMetrics = metrics
+                    )
                     abandonAudioFocus()
                     onComplete?.invoke()
                 }
@@ -605,7 +776,11 @@ class HumeraSpeechOutputController(
         }
     }
 
-    private suspend fun playPcm16Audio(
+    /**
+     * Reuses ONE persistent [AudioTrack] across consecutive chunks matching [sampleRateHertz]
+     * so sentence-to-sentence transitions are seamless without pops or hardware re-init latency.
+     */
+    private suspend fun playPcm16WithReusableTrack(
         pcmBytes: ByteArray,
         sampleRateHertz: Int,
         volume: Float,
@@ -617,12 +792,38 @@ class HumeraSpeechOutputController(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
 
+        val track = ensureReusableTrack(sampleRateHertz, minBuf)
+        track.setVolume(volume.coerceIn(0.1f, 1.0f))
+        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            track.play()
+        }
+
+        var offset = 0
+        val step = minBuf
+        while (offset < pcmBytes.size && sessionToken.get() == token) {
+            val count = (pcmBytes.size - offset).coerceAtMost(step)
+            val written = track.write(pcmBytes, offset, count)
+            if (written <= 0) break
+            _audioLevel.value = estimatePcmAmplitude(pcmBytes, offset, written)
+            offset += written
+        }
+    }
+
+    private fun ensureReusableTrack(sampleRateHertz: Int, minBuf: Int): AudioTrack {
+        val existing = reusableAudioTrack
+        if (existing != null && reusableTrackSampleRate == sampleRateHertz &&
+            existing.state == AudioTrack.STATE_INITIALIZED
+        ) {
+            return existing
+        }
+        stopAndReleaseReusableTrack(drain = false)
+
         val usageAttr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             AudioAttributes.USAGE_ASSISTANT
         } else {
             AudioAttributes.USAGE_MEDIA
         }
-        val track = AudioTrack.Builder()
+        val created = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(usageAttr)
@@ -636,39 +837,34 @@ class HumeraSpeechOutputController(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf)
+            .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        activeAudioTrack = track
-        try {
-            track.setVolume(volume.coerceIn(0.1f, 1.0f))
-            track.play()
-            var offset = 0
-            val step = minBuf
-            while (offset < pcmBytes.size && sessionToken.get() == token) {
-                val count = (pcmBytes.size - offset).coerceAtMost(step)
-                val written = track.write(pcmBytes, offset, count)
-                if (written <= 0) break
-                _audioLevel.value = estimatePcmAmplitude(pcmBytes, offset, written)
-                offset += written
-            }
-            if (sessionToken.get() == token) {
-                try {
-                    track.stop()
-                } catch (_: Exception) {
+        reusableAudioTrack = created
+        reusableTrackSampleRate = sampleRateHertz
+        return created
+    }
+
+    private fun stopAndReleaseReusableTrack(drain: Boolean) {
+        val track = reusableAudioTrack
+        reusableAudioTrack = null
+        reusableTrackSampleRate = 0
+        if (track != null) {
+            try {
+                if (!drain) {
+                    track.pause()
+                    track.flush()
                 }
+                track.stop()
+            } catch (_: Exception) {
             }
-        } finally {
             try {
                 track.release()
             } catch (_: Exception) {
             }
-            if (activeAudioTrack === track) {
-                activeAudioTrack = null
-            }
-            _audioLevel.value = 0f
         }
+        _audioLevel.value = 0f
     }
 
     private fun estimatePcmAmplitude(bytes: ByteArray, offset: Int, length: Int): Float {
@@ -694,16 +890,15 @@ class HumeraSpeechOutputController(
         languageTag: String,
         settings: HumeraSettings,
         token: Int
-    ) {
+    ): Boolean {
         val engine = tts
         if (engine == null || !ttsReady) {
             _runtimeStatus.value = _runtimeStatus.value.copy(
                 lastError = "Android Text-to-Speech is not ready on this device."
             )
-            return
+            return false
         }
 
-        // Check language availability before speaking (never silently read HI/BN with EN voice)
         val locale = VoiceLanguageDetector.toLocale(languageTag)
         val avail = engine.isLanguageAvailable(locale)
         val langSupported = avail == TextToSpeech.LANG_AVAILABLE ||
@@ -714,19 +909,17 @@ class HumeraSpeechOutputController(
             _runtimeStatus.value = _runtimeStatus.value.copy(
                 fallbackNotice = "Install the ${VoiceLanguageDetector.languageLabelFor(languageTag)} voice pack in Android TTS settings to hear natural pronunciation."
             )
-            return
+            return false
         }
 
-        // Apply selected Android Voice object if present
         val matchedAndroidVoice = try {
             val allVoices = engine.voices.orEmpty()
             if (preferredVoice != null) {
                 allVoices.firstOrNull { it.name == preferredVoice.id }
             } else {
-                // Pick best matching local female/male voice for this locale
                 val gender = VoiceGender.fromId(settings.selectedVoiceGender)
                 val bestProfile = VoiceCatalogSelector.selectBestVoice(
-                    preferredProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+                    preferredProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
                     preferredVoiceId = settings.selectedVoiceId,
                     preferredGender = gender,
                     targetLanguageTag = languageTag,
@@ -765,10 +958,10 @@ class HumeraSpeechOutputController(
         val queued = engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         if (queued == TextToSpeech.ERROR) {
             deferred.complete(false)
-            return
+            return false
         }
 
-        try {
+        return try {
             deferred.await()
         } finally {
             if (currentUtteranceDeferred === deferred) {
@@ -787,14 +980,7 @@ class HumeraSpeechOutputController(
         currentUtteranceDeferred?.cancel()
         currentUtteranceDeferred = null
 
-        try {
-            activeAudioTrack?.let { track ->
-                track.pause()
-                track.flush()
-                track.stop()
-            }
-        } catch (_: Exception) {
-        }
+        stopAndReleaseReusableTrack(drain = false)
 
         try {
             tts?.stop()
@@ -848,12 +1034,13 @@ class HumeraSpeechOutputController(
             .replace("_", " ")
             .replaceFirstChar { it.uppercase() }
             .ifBlank { "Voice" }
-        val displayName = "${VoiceLanguageDetector.languageLabelFor(localeTag)} • ${gender.displayName} ($readableVariant)"
+        val genderLabel = if (gender == VoiceGender.UNKNOWN) "Device Voice" else gender.displayName
+        val displayName = "${VoiceLanguageDetector.languageLabelFor(localeTag)} • $genderLabel ($readableVariant)"
 
         return VoiceProfile(
             id = rawName,
             displayName = displayName,
-            provider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            provider = TtsProviderType.LOCAL_DEVICE_VOICE,
             gender = gender,
             localeTag = localeTag,
             languageLabel = VoiceLanguageDetector.languageLabelFor(localeTag),
@@ -870,7 +1057,11 @@ class HumeraSpeechOutputController(
         )
     }
 
-    private fun inferGenderFromAndroidVoice(name: String, features: Set<String>): VoiceGender {
+    /**
+     * Truthful Android voice gender inference: returns [VoiceGender.UNKNOWN] when the platform
+     * voice metadata does not explicitly indicate female or male rather than fabricating a label.
+     */
+    internal fun inferGenderFromAndroidVoice(name: String, features: Set<String>): VoiceGender {
         val lower = name.lowercase(Locale.ROOT)
         val joinedFeatures = features.joinToString(" ").lowercase(Locale.ROOT)
         val femaleHints = listOf(
@@ -882,7 +1073,7 @@ class HumeraSpeechOutputController(
         return when {
             joinedFeatures.contains("female") || femaleHints.any { lower.contains(it) } -> VoiceGender.FEMALE
             joinedFeatures.contains("male") || maleHints.any { lower.contains(it) } -> VoiceGender.MALE
-            else -> VoiceGender.FEMALE
+            else -> VoiceGender.UNKNOWN
         }
     }
 

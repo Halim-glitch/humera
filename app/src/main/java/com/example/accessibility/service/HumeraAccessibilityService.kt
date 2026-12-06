@@ -2,13 +2,20 @@ package com.example.accessibility.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.pm.PackageManager
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.core.database.SensitiveDataGuard
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
+import com.example.domain.models.ElementBounds
+import com.example.domain.models.InteractiveUiElement
+import com.example.domain.models.ScreenContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,21 +33,221 @@ class HumeraAccessibilityService : AccessibilityService() {
         private val _activePackageName = MutableStateFlow("")
         val activePackageName: StateFlow<String> = _activePackageName.asStateFlow()
 
+        private val _latestScreenContext = MutableStateFlow<ScreenContext?>(null)
+        val latestScreenContext: StateFlow<ScreenContext?> = _latestScreenContext.asStateFlow()
+
+        @Volatile
+        private var lastContextRefreshMs: Long = 0L
+
+        private const val EVENT_REFRESH_THROTTLE_MS = 350L
+
         private val SENSITIVE_PACKAGE_HINTS = listOf(
-            "keyguard", "biometric", "lockscreen", "credential", "authenticator"
+            "keyguard", "biometric", "lockscreen", "credential", "authenticator", "password"
         )
+
+        fun invalidateScreenContextCache(reason: String = "window_changed") {
+            _latestScreenContext.value = null
+            lastContextRefreshMs = 0L
+            HumeraDiagnosticsLogger.log(
+                DiagnosticEventType.ACCESSIBILITY_CONTEXT_EXTRACTED,
+                "Screen context cache invalidated ($reason)"
+            )
+        }
+
+        internal fun updateCachedScreenContextForTest(context: ScreenContext?) {
+            _latestScreenContext.value = context
+        }
+
+        /**
+         * Pure node-tree extractor separated from AccessibilityService lookup so both live service
+         * and Robolectric tests run identical privacy-preserving extraction logic.
+         */
+        fun extractScreenContextFromNode(
+            root: AccessibilityNodeInfo?,
+            resolveAppName: (String) -> String = { it },
+            maxNodes: Int = 60,
+            nowMs: Long = System.currentTimeMillis()
+        ): ScreenContext {
+            if (root == null) {
+                return ScreenContext(timestamp = nowMs)
+            }
+            val pkg = root.packageName?.toString().orEmpty()
+            val appName = if (pkg.isNotBlank()) resolveAppName(pkg) else ""
+            if (SENSITIVE_PACKAGE_HINTS.any { pkg.lowercase().contains(it) }) {
+                return ScreenContext(
+                    packageName = pkg,
+                    applicationName = appName,
+                    screenTitle = "Protected Authentication Screen",
+                    visibleText = listOf("Protected system authentication window (redacted)."),
+                    timestamp = nowMs,
+                    redactedSensitiveFields = true
+                )
+            }
+
+            val visibleText = LinkedHashSet<String>()
+            val interactiveElements = mutableListOf<InteractiveUiElement>()
+            val elementBounds = LinkedHashMap<String, ElementBounds>()
+            val accessibilityActions = LinkedHashSet<String>()
+            var redactedSensitive = false
+            var screenTitle = ""
+            var visitedCount = 0
+
+            fun traverse(node: AccessibilityNodeInfo?) {
+                if (node == null || visitedCount >= maxNodes) return
+                visitedCount++
+
+                if (isSensitiveNodeStatic(node)) {
+                    redactedSensitive = true
+                    return
+                }
+
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                val label = rawText.ifBlank { rawDesc }
+                val viewId = node.viewIdResourceName.orEmpty()
+                val className = node.className?.toString().orEmpty()
+
+                if (label.isNotBlank()) {
+                    val safeLabel = label.take(140)
+                    visibleText.add(safeLabel)
+                    if (screenTitle.isBlank() &&
+                        !node.isEditable &&
+                        safeLabel.length in 2..64 &&
+                        (viewId.contains("title", ignoreCase = true) ||
+                            viewId.contains("toolbar", ignoreCase = true) ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && node.isHeading))
+                    ) {
+                        screenTitle = safeLabel
+                    }
+                }
+
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                val bounds = ElementBounds(rect.left, rect.top, rect.right, rect.bottom)
+
+                val nodeActions = extractActionLabels(node)
+                accessibilityActions.addAll(nodeActions)
+
+                val isInteractive = node.isClickable || node.isEditable || node.isScrollable || node.isLongClickable
+                if (isInteractive && (label.isNotBlank() || viewId.isNotBlank())) {
+                    val element = InteractiveUiElement(
+                        label = rawText.take(100),
+                        contentDescription = rawDesc.take(100),
+                        viewId = viewId,
+                        className = className.substringAfterLast('.'),
+                        isClickable = node.isClickable,
+                        isEditable = node.isEditable,
+                        isScrollable = node.isScrollable,
+                        isFocused = node.isFocused,
+                        isSelected = node.isSelected,
+                        bounds = bounds,
+                        actions = nodeActions
+                    )
+                    interactiveElements.add(element)
+                    val key = element.displayLabel.ifBlank { "node_$visitedCount" }
+                    if (!elementBounds.containsKey(key)) {
+                        elementBounds[key] = bounds
+                    }
+                }
+
+                for (i in 0 until node.childCount) {
+                    if (visitedCount >= maxNodes) break
+                    traverse(node.getChild(i))
+                }
+            }
+
+            traverse(root)
+
+            if (screenTitle.isBlank()) {
+                screenTitle = visibleText.firstOrNull { it.length in 2..56 }.orEmpty()
+            }
+
+            return ScreenContext(
+                packageName = pkg,
+                applicationName = appName,
+                screenTitle = screenTitle,
+                visibleText = visibleText.toList(),
+                interactiveElements = interactiveElements,
+                elementBounds = elementBounds,
+                accessibilityActions = accessibilityActions.toList(),
+                timestamp = nowMs,
+                redactedSensitiveFields = redactedSensitive
+            )
+        }
+
+        fun isSensitiveNodeStatic(node: AccessibilityNodeInfo?): Boolean {
+            if (node == null) return true
+            if (node.isPassword) return true
+
+            val inputVariation = node.inputType and InputType.TYPE_MASK_VARIATION
+            val isPasswordInputType = inputVariation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                inputVariation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                inputVariation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            if (isPasswordInputType) return true
+
+            val pkg = node.packageName?.toString().orEmpty().lowercase()
+            if (SENSITIVE_PACKAGE_HINTS.any { pkg.contains(it) }) return true
+
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString().orEmpty()
+            } else ""
+            val combinedMeta = listOf(
+                node.text?.toString().orEmpty(),
+                node.contentDescription?.toString().orEmpty(),
+                node.viewIdResourceName.orEmpty(),
+                hint
+            ).joinToString(" ")
+            return SensitiveDataGuard.containsSensitiveSecret(combinedMeta)
+        }
+
+        private fun extractActionLabels(node: AccessibilityNodeInfo): List<String> {
+            val actions = LinkedHashSet<String>()
+            if (node.isClickable) actions.add("CLICK")
+            if (node.isLongClickable) actions.add("LONG_CLICK")
+            if (node.isEditable) actions.add("SET_TEXT")
+            if (node.isScrollable) actions.add("SCROLL")
+            node.actionList?.forEach { action ->
+                when (action.id) {
+                    AccessibilityNodeInfo.ACTION_CLICK -> actions.add("CLICK")
+                    AccessibilityNodeInfo.ACTION_LONG_CLICK -> actions.add("LONG_CLICK")
+                    AccessibilityNodeInfo.ACTION_SET_TEXT -> actions.add("SET_TEXT")
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> actions.add("SCROLL_FORWARD")
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> actions.add("SCROLL_BACKWARD")
+                    AccessibilityNodeInfo.ACTION_FOCUS -> actions.add("FOCUS")
+                }
+            }
+            return actions.toList()
+        }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isServiceConnected.value = true
+        extractScreenContext()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()
+        val previousPkg = _activePackageName.value
         if (!pkg.isNullOrBlank()) {
             _activePackageName.value = pkg
+        }
+        val eventType = event?.eventType ?: return
+        val windowChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            (!pkg.isNullOrBlank() && pkg != previousPkg)
+
+        if (windowChanged) {
+            _latestScreenContext.value = null
+            lastContextRefreshMs = 0L
+            extractScreenContext()
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            val now = System.currentTimeMillis()
+            if (now - lastContextRefreshMs >= EVENT_REFRESH_THROTTLE_MS) {
+                extractScreenContext()
+            }
         }
     }
 
@@ -49,39 +256,63 @@ class HumeraAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         instance = null
         _isServiceConnected.value = false
+        _latestScreenContext.value = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         instance = null
         _isServiceConnected.value = false
+        _latestScreenContext.value = null
         super.onDestroy()
     }
 
-    fun isSensitiveNode(node: AccessibilityNodeInfo?): Boolean {
-        if (node == null) return true
-        if (node.isPassword) return true
+    fun isSensitiveNode(node: AccessibilityNodeInfo?): Boolean = isSensitiveNodeStatic(node)
 
-        val inputVariation = node.inputType and InputType.TYPE_MASK_VARIATION
-        val isPasswordInputType = inputVariation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-            inputVariation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-            inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-            inputVariation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        if (isPasswordInputType) return true
+    private fun resolveApplicationName(packageName: String): String {
+        if (packageName.isBlank()) return ""
+        return try {
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(packageName, 0)
+            }
+            packageManager.getApplicationLabel(appInfo).toString().ifBlank { packageName }
+        } catch (_: Exception) {
+            packageName
+        }
+    }
 
-        val pkg = node.packageName?.toString().orEmpty().lowercase()
-        if (SENSITIVE_PACKAGE_HINTS.any { pkg.contains(it) }) return true
-
-        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            node.hintText?.toString().orEmpty()
-        } else ""
-        val combinedMeta = listOf(
-            node.text?.toString().orEmpty(),
-            node.contentDescription?.toString().orEmpty(),
-            node.viewIdResourceName.orEmpty(),
-            hint
-        ).joinToString(" ")
-        return SensitiveDataGuard.containsSensitiveSecret(combinedMeta)
+    /**
+     * System A: Extracts a privacy-filtered structured [ScreenContext] from the active window tree,
+     * updates the live cache, and logs non-sensitive metadata to diagnostics.
+     */
+    fun extractScreenContext(maxNodes: Int = 60): ScreenContext {
+        val root = rootInActiveWindow
+        val now = System.currentTimeMillis()
+        val extracted = extractScreenContextFromNode(
+            root = root,
+            resolveAppName = ::resolveApplicationName,
+            maxNodes = maxNodes,
+            nowMs = now
+        )
+        _latestScreenContext.value = extracted
+        lastContextRefreshMs = now
+        if (extracted.packageName.isNotBlank()) {
+            _activePackageName.value = extracted.packageName
+        }
+        HumeraDiagnosticsLogger.log(
+            type = DiagnosticEventType.ACCESSIBILITY_CONTEXT_EXTRACTED,
+            message = "Extracted screen context",
+            metadata = mapOf(
+                "package" to extracted.packageName.ifBlank { "none" },
+                "textCount" to extracted.visibleText.size.toString(),
+                "interactiveCount" to extracted.interactiveElements.size.toString(),
+                "redacted" to extracted.redactedSensitiveFields.toString()
+            )
+        )
+        return extracted
     }
 
     fun performSwipeGesture(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 320L): Boolean {
@@ -201,47 +432,8 @@ class HumeraAccessibilityService : AccessibilityService() {
 
     /** Produces a privacy-filtered summary of visible accessible UI nodes (omits passwords, OTPs, lock screens). */
     fun buildSafeHierarchySummary(maxNodes: Int = 35): String {
-        val root = rootInActiveWindow ?: return "No active accessible window."
-        val pkg = root.packageName?.toString().orEmpty()
-        if (SENSITIVE_PACKAGE_HINTS.any { pkg.lowercase().contains(it) }) {
-            return "Protected system authentication window (redacted)."
-        }
-        val items = mutableListOf<String>()
-        collectSafeLabels(root, items, maxNodes)
-        return buildString {
-            if (pkg.isNotBlank()) append("Package: $pkg\n")
-            if (items.isEmpty()) {
-                append("No readable non-sensitive UI labels found.")
-            } else {
-                append(items.joinToString("\n"))
-            }
-        }
-    }
-
-    private fun collectSafeLabels(
-        node: AccessibilityNodeInfo?,
-        output: MutableList<String>,
-        maxNodes: Int
-    ) {
-        if (node == null || output.size >= maxNodes) return
-        if (isSensitiveNode(node)) return
-
-        val rawText = node.text?.toString()?.trim().orEmpty()
-        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-        val label = rawText.ifBlank { rawDesc }
-
-        if (label.isNotBlank()) {
-            val roleTag = when {
-                node.isEditable -> "[Input]"
-                node.isClickable -> "[Button]"
-                node.isScrollable -> "[Scrollable]"
-                else -> "[Text]"
-            }
-            output.add("$roleTag ${label.take(80)}")
-        }
-        for (i in 0 until node.childCount) {
-            if (output.size >= maxNodes) break
-            collectSafeLabels(node.getChild(i), output, maxNodes)
-        }
+        val context = extractScreenContext(maxNodes = maxNodes)
+        if (context.isEmpty) return "No active accessible window."
+        return context.toPromptSummary(maxVisibleLines = maxNodes, maxControls = maxNodes)
     }
 }

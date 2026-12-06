@@ -16,6 +16,7 @@ import com.example.core.database.ApiKeyEntity
 import com.example.core.database.AutomationLogEntity
 import com.example.core.database.ConversationMessageEntity
 import com.example.core.database.MemoryItemEntity
+import com.example.core.diagnostics.DiagnosticLogEntry
 import com.example.core.permissions.PermissionStatusTracker
 import com.example.data.local.HumeraPreferencesRepository
 import com.example.device.DeviceControlManager
@@ -25,10 +26,14 @@ import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.InstalledAppInfo
+import com.example.domain.models.MicOwner
 import com.example.domain.models.PermissionStatusItem
 import com.example.domain.models.PermissionSummary
 import com.example.domain.models.ScreenAnalysisResult
+import com.example.domain.models.ScreenContext
+import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.TaskExecutionState
+import com.example.domain.models.VoiceLifecycleState
 import com.example.runtime.HumeraAssistantRuntime
 import com.example.voice.tts.InstalledTtsEngineInfo
 import com.example.voice.tts.VoiceProfile
@@ -69,6 +74,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val isTestingWakeWord: StateFlow<Boolean> = runtime.isTestingWakeWord
     val wakeEnrollmentBanner: StateFlow<String?> = runtime.wakeEnrollmentBanner
     val exportedDataJson: StateFlow<String?> = runtime.exportedDataJson
+    val exportedDiagnosticsJson: StateFlow<String?> = runtime.exportedDiagnosticsJson
     val liveFailoverStatus: StateFlow<FailoverStatusUpdate?> = runtime.liveFailoverStatus
     val modelTestBanner: StateFlow<String?> = runtime.modelTestBanner
     val isTestingModel: StateFlow<Boolean> = runtime.isTestingModel
@@ -95,7 +101,9 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val installedTtsEngines: StateFlow<List<InstalledTtsEngineInfo>> = runtime.installedTtsEngines
     val activeNotifications: StateFlow<List<ActiveNotificationItem>> = runtime.activeNotifications
     val isAccessibilityConnected: StateFlow<Boolean> = runtime.isAccessibilityConnected
+    val latestScreenContext: StateFlow<ScreenContext?> = runtime.latestScreenContext
     val isScreenProjectionActive: StateFlow<Boolean> = runtime.isScreenProjectionActive
+    val screenVisionStatus: StateFlow<ScreenVisionStatus> = runtime.screenVisionStatus
     val isForegroundServiceRunning: StateFlow<Boolean> = runtime.isForegroundServiceRunning
     val isServicePaused: StateFlow<Boolean> = runtime.isServicePaused
     val isWakeStandbyActive: StateFlow<Boolean> = runtime.isWakeStandbyActive
@@ -106,8 +114,12 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
     val lastWakeEventAtMs: StateFlow<Long?> = runtime.lastWakeEventAtMs
     val lastWakeConfidence: StateFlow<Float> = runtime.lastWakeConfidence
     val lastBackgroundError: StateFlow<String?> = runtime.lastBackgroundError
+    val voiceLifecycleState: StateFlow<VoiceLifecycleState> = runtime.voiceLifecycleState
+    val micOwner: StateFlow<MicOwner> = runtime.micOwner
+    val activeAudioRoute: StateFlow<String> = runtime.activeAudioRoute
     val enrolledWakeTemplateCount: StateFlow<Int> = runtime.enrolledWakeTemplateCount
     val wakeNoiseFloorRms: StateFlow<Float> = runtime.wakeNoiseFloorRms
+    val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = runtime.diagnosticLogs
     val taskExecutionState: StateFlow<TaskExecutionState> = runtime.taskExecutionState
 
     fun refreshPermissionsAndTelemetry() = runtime.refreshPermissionsAndTelemetry()
@@ -142,6 +154,7 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopVoicePreview() = runtime.stopVoicePreview()
     fun openInstallTtsVoicePack() = runtime.openInstallTtsVoicePack()
+    fun switchToLocalDeviceVoice() = runtime.switchToLocalDeviceVoice()
 
     // Background Assistant & One-Tap Activation
     fun enableBackgroundHumera(): Pair<Boolean, String> = runtime.enableBackgroundHumera()
@@ -170,16 +183,23 @@ class HumeraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun analyzeCameraBitmap(bitmap: Bitmap, question: String) = runtime.analyzeCameraBitmap(bitmap, question)
     fun setVoiceActivationEnabled(enabled: Boolean) = runtime.setVoiceActivationEnabled(enabled)
-    fun startScreenCaptureService(resultCode: Int, data: Intent) = runtime.startScreenCaptureService(resultCode, data)
+    fun startScreenCaptureService(resultCode: Int, data: Intent, singleAppMode: Boolean = false) =
+        runtime.startScreenCaptureService(resultCode, data, singleAppMode)
+    fun pauseScreenCaptureService() = runtime.pauseScreenCaptureService()
+    fun resumeScreenCaptureService() = runtime.resumeScreenCaptureService()
+    fun setLiveScreenVisionEnabled(enabled: Boolean) = runtime.setLiveScreenVisionEnabled(enabled)
     fun stopScreenCaptureService() = runtime.stopScreenCaptureService()
     fun setFloatingBubbleEnabled(enabled: Boolean) = runtime.setFloatingBubbleEnabled(enabled)
 
-    // Settings, Onboarding, Memory & Privacy
+    // Settings, Onboarding, Memory, Diagnostics & Privacy
     fun updateSettings(transform: (HumeraSettings) -> HumeraSettings) = runtime.updateSettings(transform)
     fun markOnboardingCompleted() = runtime.markOnboardingCompleted()
     fun setDataRetentionDays(days: Int) = runtime.setDataRetentionDays(days)
     fun exportSafeLocalData() = runtime.exportSafeLocalData()
     fun dismissExportedJson() = runtime.dismissExportedJson()
+    fun exportRedactedDiagnostics() = runtime.exportRedactedDiagnostics()
+    fun dismissExportedDiagnostics() = runtime.dismissExportedDiagnostics()
+    fun clearDiagnosticLogs() = runtime.clearDiagnosticLogs()
     fun clearAllLocalData() = runtime.clearAllLocalData()
     fun addOrUpdateMemory(category: String, keyLabel: String, valueText: String): Boolean =
         runtime.addOrUpdateMemory(category, keyLabel, valueText)

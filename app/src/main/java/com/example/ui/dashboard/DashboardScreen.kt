@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.CameraAlt
@@ -28,16 +29,20 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -58,7 +63,16 @@ import com.example.core.database.ConversationMessageEntity
 import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.HumeraSettings
+import com.example.domain.models.MicOwner
+import com.example.domain.models.ScreenVisionState
+import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.TaskExecutionState
+import com.example.domain.models.VoiceLifecycleState
+import com.example.voice.tts.TtsProviderType
+import com.example.voice.tts.VoiceRuntimeStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.example.ui.components.HumeraGlassCard
 import com.example.ui.components.HumeraHolographicCore
 import com.example.ui.components.StatusPillBadge
@@ -94,6 +108,12 @@ fun DashboardScreen(
     isWakeStandbyActive: Boolean = false,
     healthyKeyCount: Int = 0,
     activeModelLabel: String = "",
+    voiceLifecycleState: VoiceLifecycleState = VoiceLifecycleState.IDLE,
+    micOwner: MicOwner = MicOwner.NONE,
+    activeAudioRoute: String = "Built-in Mic",
+    screenVisionStatus: ScreenVisionStatus = ScreenVisionStatus(),
+    voiceRuntimeStatus: VoiceRuntimeStatus = VoiceRuntimeStatus(),
+    isServicePaused: Boolean = false,
     recentMessages: List<ConversationMessageEntity>,
     taskState: TaskExecutionState,
     onTapCore: () -> Unit,
@@ -101,6 +121,11 @@ fun DashboardScreen(
     onStopAll: () -> Unit,
     onDismissError: () -> Unit,
     onScreenVisionClick: () -> Unit,
+    onPauseScreenVision: () -> Unit = {},
+    onResumeScreenVision: () -> Unit = {},
+    onStopScreenVision: () -> Unit = {},
+    onToggleLiveScreenVision: (Boolean) -> Unit = {},
+    onPauseOrResumeBackground: () -> Unit = {},
     onCameraVisionClick: () -> Unit,
     onOpenTasks: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -331,6 +356,153 @@ fun DashboardScreen(
                 }
             }
 
+            // QUICK RUNTIME STATUS PANEL (Truthful Mic, Wake, Screen Vision, AI & Voice State)
+            val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+            HumeraGlassCard(
+                borderColor = when {
+                    screenVisionStatus.state == ScreenVisionState.ACTIVE -> NeonCyan.copy(alpha = 0.65f)
+                    isWakeStandbyActive -> HoloMint.copy(alpha = 0.55f)
+                    else -> GlassBorderSubtle
+                },
+                modifier = Modifier.testTag("quick_status_panel")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("LIVE SYSTEM STATUS", style = MaterialTheme.typography.labelMedium, color = NeonCyan)
+                    Text(
+                        text = voiceLifecycleState.label.uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (micOwner != MicOwner.NONE) HoloMint else MutedSlate
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusPillBadge(
+                        label = "MIC: ${micOwner.label.uppercase()} ($activeAudioRoute)",
+                        dotColor = if (micOwner != MicOwner.NONE) HoloMint else MutedSlate
+                    )
+                    StatusPillBadge(
+                        label = "WAKE: ${if (isWakeStandbyActive) "ACTIVE" else "OFF"}",
+                        dotColor = if (isWakeStandbyActive) HoloMint else MutedSlate
+                    )
+                    StatusPillBadge(
+                        label = "VISION: ${screenVisionStatus.state.label}",
+                        dotColor = when (screenVisionStatus.state) {
+                            ScreenVisionState.ACTIVE -> NeonCyan
+                            ScreenVisionState.PAUSED -> AmberWarning
+                            ScreenVisionState.OFF -> MutedSlate
+                        }
+                    )
+                    StatusPillBadge(
+                        label = "VOICE: ${if (voiceRuntimeStatus.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) "CHIRP 3 HD" else "LOCAL"}",
+                        dotColor = if (voiceRuntimeStatus.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) SolarGold else ElectricBlue
+                    )
+                }
+
+                if (screenVisionStatus.state != ScreenVisionState.OFF || !screenVisionStatus.captureError.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    val lastFrameText = screenVisionStatus.lastFrameAtMs?.let { timeFmt.format(Date(it)) } ?: "On-demand"
+                    Text(
+                        text = "Screen Vision: ${screenVisionStatus.state.label} • App: ${screenVisionStatus.capturedAppLabel} • Last frame: $lastFrameText (${screenVisionStatus.framesCapturedCount})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StarlightWhite
+                    )
+                    if (!screenVisionStatus.captureError.isNullOrBlank()) {
+                        Text(
+                            text = screenVisionStatus.captureError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberWarning
+                        )
+                    }
+                    if (screenVisionStatus.state != ScreenVisionState.OFF) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Low-frequency Live Vision",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                            Switch(
+                                checked = screenVisionStatus.isLiveSessionEnabled,
+                                onCheckedChange = onToggleLiveScreenVision,
+                                colors = SwitchDefaults.colors(checkedThumbColor = ObsidianVoid, checkedTrackColor = NeonCyan),
+                                modifier = Modifier.testTag("toggle_live_screen_vision")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (screenVisionStatus.state == ScreenVisionState.PAUSED) onResumeScreenVision()
+                                    else onPauseScreenVision()
+                                },
+                                modifier = Modifier.weight(1f).testTag("screen_vision_pause_resume_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (screenVisionStatus.state == ScreenVisionState.PAUSED) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (screenVisionStatus.state == ScreenVisionState.PAUSED) "Resume" else "Pause",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onStopScreenVision,
+                                modifier = Modifier.weight(1f).testTag("screen_vision_stop_button")
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, tint = AlertCrimson, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Stop Sharing", style = MaterialTheme.typography.labelSmall, color = AlertCrimson)
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPauseOrResumeBackground,
+                            modifier = Modifier.weight(1f).testTag("quick_panel_pause_resume_bg")
+                        ) {
+                            Icon(
+                                imageVector = if (isServicePaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isServicePaused) "Resume BG" else "Pause BG", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onStopAll,
+                            modifier = Modifier.weight(1f).testTag("quick_panel_stop_all")
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, tint = AlertCrimson, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Stop All", style = MaterialTheme.typography.labelSmall, color = AlertCrimson)
+                        }
+                    }
+                }
+            }
+
             // ACTIVE MULTI-COMMAND TASK PROGRESS CARD
             if (taskState.totalCount > 0) {
                 HumeraGlassCard(
@@ -461,7 +633,7 @@ fun DashboardScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 DockShortcutChip(
-                    icon = Icons.Default.ScreenShare,
+                    icon = Icons.AutoMirrored.Filled.ScreenShare,
                     label = if (isScreenProjectionActive) "Inspect Screen" else "Screen Vision",
                     accent = if (isScreenProjectionActive) HoloMint else NeonCyan,
                     onClick = onScreenVisionClick,

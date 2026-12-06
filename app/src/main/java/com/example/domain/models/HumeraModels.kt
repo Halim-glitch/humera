@@ -4,13 +4,40 @@ import android.graphics.drawable.Drawable
 
 enum class AssistantState {
     IDLE,
+    WAKE_DETECTED,
     CONNECTING,
     LISTENING,
     THINKING,
+    SCREEN_VISION,
     EXECUTING,
     SPEAKING,
     ERROR,
     PAUSED
+}
+
+/**
+ * Explicit, observable 8-stage voice assistant lifecycle state machine.
+ */
+enum class VoiceLifecycleState(val label: String) {
+    IDLE("Idle"),
+    WAKE_STANDBY("Wake Standby"),
+    WAKE_DETECTED("Wake Detected"),
+    COMMAND_CAPTURE("Command Capture"),
+    PROCESSING("Processing"),
+    EXECUTING("Executing"),
+    SPEAKING("Speaking"),
+    RESUME_WAKE_STANDBY("Resuming Wake Standby")
+}
+
+/**
+ * Enforces single active microphone ownership across AudioRecord wake detector,
+ * SpeechRecognizer command capture, and wake-word sample enrollment.
+ */
+enum class MicOwner(val label: String) {
+    NONE("Idle"),
+    WAKE_DETECTOR("Offline Wake Detector"),
+    SPEECH_RECOGNIZER("Speech Recognizer"),
+    ENROLLMENT("Wake Enrollment")
 }
 
 enum class PermissionStatus {
@@ -171,7 +198,7 @@ data class HumeraSettings(
     val rateLimitCooldownSeconds: Int = 30,
 
     // Voice Studio & Neural / Local TTS Settings
-    val ttsProvider: String = "AUTO_NEURAL_WITH_FALLBACK", // AUTO_NEURAL_WITH_FALLBACK, CLOUD_CHIRP3_HD, ANDROID_SYSTEM_TTS
+    val ttsProvider: String = "LOCAL_DEVICE_VOICE", // PREMIUM_NEURAL_VOICE, LOCAL_DEVICE_VOICE
     val selectedVoiceId: String = "",
     val selectedVoiceGender: String = "FEMALE", // FEMALE, MALE
     val selectedVoiceLanguage: String = "en-IN", // en-IN, en-US, hi-IN, bn-IN
@@ -212,6 +239,7 @@ data class HumeraSettings(
     // Privacy, Retention & First-Launch Onboarding
     val localOnlyMode: Boolean = false,
     val screenSharingEnabled: Boolean = false,
+    val liveScreenVisionEnabled: Boolean = false,
     val microphoneAllowed: Boolean = true,
     val cameraAllowed: Boolean = true,
     val personalizationEnabled: Boolean = true,

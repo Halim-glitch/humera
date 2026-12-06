@@ -74,6 +74,7 @@ class HumeraPreferencesRepository(private val context: Context) {
 
         val LOCAL_ONLY_MODE = booleanPreferencesKey("local_only_mode")
         val SCREEN_SHARING = booleanPreferencesKey("screen_sharing")
+        val LIVE_SCREEN_VISION = booleanPreferencesKey("live_screen_vision")
         val MIC_ALLOWED = booleanPreferencesKey("mic_allowed")
         val CAMERA_ALLOWED = booleanPreferencesKey("camera_allowed")
         val PERSONALIZATION = booleanPreferencesKey("personalization")
@@ -106,7 +107,7 @@ class HumeraPreferencesRepository(private val context: Context) {
                 ?: "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen,gemini-2.5-flash,gemini-2.5-flash-lite",
             modelCacheTtlMinutes = (prefs[Keys.MODEL_CACHE_TTL_MINUTES] ?: 30).coerceIn(5, 180),
             rateLimitCooldownSeconds = (prefs[Keys.RATE_LIMIT_COOLDOWN_SECONDS] ?: 30).coerceIn(10, 180),
-            ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "AUTO_NEURAL_WITH_FALLBACK",
+            ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "LOCAL_DEVICE_VOICE",
             selectedVoiceId = prefs[Keys.SELECTED_VOICE_ID] ?: "",
             selectedVoiceGender = prefs[Keys.SELECTED_VOICE_GENDER] ?: "FEMALE",
             selectedVoiceLanguage = prefs[Keys.SELECTED_VOICE_LANGUAGE] ?: "en-IN",
@@ -139,6 +140,7 @@ class HumeraPreferencesRepository(private val context: Context) {
             confirmSensitiveActions = prefs[Keys.CONFIRM_SENSITIVE] ?: true,
             localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: false,
             screenSharingEnabled = prefs[Keys.SCREEN_SHARING] ?: false,
+            liveScreenVisionEnabled = prefs[Keys.LIVE_SCREEN_VISION] ?: false,
             microphoneAllowed = prefs[Keys.MIC_ALLOWED] ?: true,
             cameraAllowed = prefs[Keys.CAMERA_ALLOWED] ?: true,
             personalizationEnabled = prefs[Keys.PERSONALIZATION] ?: true,
@@ -214,6 +216,7 @@ class HumeraPreferencesRepository(private val context: Context) {
             prefs[Keys.CONFIRM_SENSITIVE] = updated.confirmSensitiveActions
             prefs[Keys.LOCAL_ONLY_MODE] = updated.localOnlyMode
             prefs[Keys.SCREEN_SHARING] = updated.screenSharingEnabled
+            prefs[Keys.LIVE_SCREEN_VISION] = updated.liveScreenVisionEnabled
             prefs[Keys.MIC_ALLOWED] = updated.microphoneAllowed
             prefs[Keys.CAMERA_ALLOWED] = updated.cameraAllowed
             prefs[Keys.PERSONALIZATION] = updated.personalizationEnabled

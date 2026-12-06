@@ -58,12 +58,16 @@ import com.example.ai.gemini.GeminiRuntimeTelemetry
 import com.example.ai.provider.AiProviderType
 import com.example.core.database.ApiKeyEntity
 import com.example.core.database.MemoryItemEntity
+import com.example.core.diagnostics.DiagnosticLogEntry
 import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.HumeraSettings
+import com.example.domain.models.MicOwner
 import com.example.domain.models.PermissionStatus
 import com.example.domain.models.PermissionStatusItem
 import com.example.domain.models.PermissionSummary
+import com.example.domain.models.ScreenVisionStatus
+import com.example.domain.models.VoiceLifecycleState
 import com.example.ui.components.HumeraGlassCard
 import com.example.ui.components.HumeraHolographicCore
 import com.example.ui.theme.AlertCrimson
@@ -131,6 +135,12 @@ fun SettingsScreen(
     lastBackgroundError: String? = null,
     wakeNoiseFloorRms: Float = 0.015f,
     isTestingWakeWord: Boolean = false,
+    voiceLifecycleState: VoiceLifecycleState = VoiceLifecycleState.IDLE,
+    micOwner: MicOwner = MicOwner.NONE,
+    activeAudioRoute: String = "Built-in Mic",
+    screenVisionStatus: ScreenVisionStatus = ScreenVisionStatus(),
+    diagnosticLogs: List<DiagnosticLogEntry> = emptyList(),
+    exportedDiagnosticsJson: String? = null,
     onUpdateSettings: ((HumeraSettings) -> HumeraSettings) -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
     onToggleVoiceActivation: (Boolean) -> Unit = {},
@@ -149,6 +159,7 @@ fun SettingsScreen(
     onPreviewVoice: (VoiceProfile?, String) -> Unit = { _, _ -> },
     onStopVoicePreview: () -> Unit = {},
     onOpenInstallTtsVoicePack: () -> Unit = {},
+    onSwitchToLocalDeviceVoice: () -> Unit = {},
     onEnableBackgroundHumera: () -> Unit = {},
     onPauseBackgroundAssistant: () -> Unit = {},
     onResumeBackgroundAssistant: () -> Unit = {},
@@ -162,6 +173,9 @@ fun SettingsScreen(
     onSetRetentionDays: (Int) -> Unit = {},
     onExportData: () -> Unit = {},
     onDismissExport: () -> Unit = {},
+    onExportDiagnostics: () -> Unit = {},
+    onDismissDiagnosticsExport: () -> Unit = {},
+    onClearDiagnosticLogs: () -> Unit = {},
     onClearAllLocalData: () -> Unit = {}
 ) {
     var previewState by remember { mutableStateOf(AssistantState.IDLE) }
@@ -329,7 +343,8 @@ fun SettingsScreen(
                 onRefreshCloudVoices = onRefreshCloudTtsVoices,
                 onPreviewVoice = onPreviewVoice,
                 onStopVoicePreview = onStopVoicePreview,
-                onOpenInstallTtsVoicePack = onOpenInstallTtsVoicePack
+                onOpenInstallTtsVoicePack = onOpenInstallTtsVoicePack,
+                onSwitchToLocalDeviceVoice = onSwitchToLocalDeviceVoice
             )
         }
 
@@ -683,9 +698,18 @@ fun SettingsScreen(
                 isForegroundServiceRunning = isForegroundServiceRunning,
                 isWakeStandbyActive = isWakeStandbyActive,
                 exportedDataJson = exportedDataJson,
+                voiceLifecycleState = voiceLifecycleState,
+                micOwner = micOwner,
+                activeAudioRoute = activeAudioRoute,
+                screenVisionStatus = screenVisionStatus,
+                diagnosticLogs = diagnosticLogs,
+                exportedDiagnosticsJson = exportedDiagnosticsJson,
                 onSetRetentionDays = onSetRetentionDays,
                 onExportData = onExportData,
                 onDismissExport = onDismissExport,
+                onExportDiagnostics = onExportDiagnostics,
+                onDismissDiagnosticsExport = onDismissDiagnosticsExport,
+                onClearDiagnosticLogs = onClearDiagnosticLogs,
                 onClearAllLocalData = onClearAllLocalData
             )
         }

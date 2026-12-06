@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -205,6 +206,12 @@ private fun HumeraRootApp(
     val validatingKeyId by vm.validatingKeyId.collectAsStateWithLifecycle()
     val keyValidationBanner by vm.keyValidationBanner.collectAsStateWithLifecycle()
     val exportedDataJson by vm.exportedDataJson.collectAsStateWithLifecycle()
+    val exportedDiagnosticsJson by vm.exportedDiagnosticsJson.collectAsStateWithLifecycle()
+    val voiceLifecycleState by vm.voiceLifecycleState.collectAsStateWithLifecycle()
+    val micOwner by vm.micOwner.collectAsStateWithLifecycle()
+    val activeAudioRoute by vm.activeAudioRoute.collectAsStateWithLifecycle()
+    val screenVisionStatus by vm.screenVisionStatus.collectAsStateWithLifecycle()
+    val diagnosticLogs by vm.diagnosticLogs.collectAsStateWithLifecycle()
     val showCameraOverlay by vm.showCameraOverlay.collectAsStateWithLifecycle()
     val isVisionAnalyzing by vm.isVisionAnalyzing.collectAsStateWithLifecycle()
     val latestVisionResult by vm.latestVisionResult.collectAsStateWithLifecycle()
@@ -220,6 +227,7 @@ private fun HumeraRootApp(
     val installedTtsEngines by vm.installedTtsEngines.collectAsStateWithLifecycle()
     val isRefreshingCloudVoices by vm.isRefreshingCloudVoices.collectAsStateWithLifecycle()
     val voiceStudioBanner by vm.voiceStudioBanner.collectAsStateWithLifecycle()
+    var showScreenVisionConsentDialog by remember { mutableStateOf(false) }
 
     val nowMs = System.currentTimeMillis()
     val healthyKeyCount = apiKeys.count {
@@ -292,12 +300,21 @@ private fun HumeraRootApp(
         }
     }
 
+    fun launchAndroidMediaProjectionConsent() {
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        mediaProjectionLauncher.launch(captureIntent)
+    }
+
     fun requestScreenProjectionOrAnalyze() {
         if (isScreenProjectionActive) {
             vm.triggerScreenAnalysis()
         } else {
-            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+            showScreenVisionConsentDialog = true
         }
     }
 
@@ -462,6 +479,12 @@ private fun HumeraRootApp(
                         } else {
                             settings.selectedModel
                         },
+                        voiceLifecycleState = voiceLifecycleState,
+                        micOwner = micOwner,
+                        activeAudioRoute = activeAudioRoute,
+                        screenVisionStatus = screenVisionStatus,
+                        voiceRuntimeStatus = voiceRuntimeStatus,
+                        isServicePaused = isServicePaused,
                         recentMessages = messages,
                         taskState = taskState,
                         onTapCore = { triggerMicWithPermissionCheck() },
@@ -469,6 +492,14 @@ private fun HumeraRootApp(
                         onStopAll = { vm.interruptAllActivity() },
                         onDismissError = { vm.clearError() },
                         onScreenVisionClick = { requestScreenProjectionOrAnalyze() },
+                        onPauseScreenVision = { vm.pauseScreenCaptureService() },
+                        onResumeScreenVision = { vm.resumeScreenCaptureService() },
+                        onStopScreenVision = { vm.stopScreenCaptureService() },
+                        onToggleLiveScreenVision = { vm.setLiveScreenVisionEnabled(it) },
+                        onPauseOrResumeBackground = {
+                            if (isServicePaused) vm.resumeBackgroundAssistant()
+                            else vm.pauseBackgroundAssistant()
+                        },
                         onCameraVisionClick = { vm.openCameraVision() },
                         onOpenTasks = { currentTab = HumeraTab.TASKS },
                         onOpenSettings = { currentTab = HumeraTab.SETTINGS },
@@ -566,6 +597,12 @@ private fun HumeraRootApp(
                         lastBackgroundError = lastBackgroundError,
                         wakeNoiseFloorRms = wakeNoiseFloorRms,
                         isTestingWakeWord = isTestingWakeWord,
+                        voiceLifecycleState = voiceLifecycleState,
+                        micOwner = micOwner,
+                        activeAudioRoute = activeAudioRoute,
+                        screenVisionStatus = screenVisionStatus,
+                        diagnosticLogs = diagnosticLogs,
+                        exportedDiagnosticsJson = exportedDiagnosticsJson,
                         onUpdateSettings = { vm.updateSettings(it) },
                         onToggleFloatingBubble = { vm.setFloatingBubbleEnabled(it) },
                         onToggleVoiceActivation = { enabled ->
@@ -604,6 +641,7 @@ private fun HumeraRootApp(
                         onPreviewVoice = { voice, lang -> vm.previewSelectedVoice(voice, lang) },
                         onStopVoicePreview = { vm.stopVoicePreview() },
                         onOpenInstallTtsVoicePack = { vm.openInstallTtsVoicePack() },
+                        onSwitchToLocalDeviceVoice = { vm.switchToLocalDeviceVoice() },
                         onEnableBackgroundHumera = { vm.enableBackgroundHumera() },
                         onPauseBackgroundAssistant = { vm.pauseBackgroundAssistant() },
                         onResumeBackgroundAssistant = { vm.resumeBackgroundAssistant() },
@@ -617,6 +655,9 @@ private fun HumeraRootApp(
                         onSetRetentionDays = { vm.setDataRetentionDays(it) },
                         onExportData = { vm.exportSafeLocalData() },
                         onDismissExport = { vm.dismissExportedJson() },
+                        onExportDiagnostics = { vm.exportRedactedDiagnostics() },
+                        onDismissDiagnosticsExport = { vm.dismissExportedDiagnostics() },
+                        onClearDiagnosticLogs = { vm.clearDiagnosticLogs() },
                         onClearAllLocalData = { vm.clearAllLocalData() }
                     )
                 }
@@ -716,8 +757,48 @@ private fun HumeraRootApp(
                             vm.stopScreenCaptureService()
                             vm.clearLatestVisionResult()
                         }) {
-                            Text("Pause Sharing", color = AlertCrimson)
+                            Text("Stop Sharing", color = AlertCrimson)
                         }
+                    }
+                }
+            )
+        }
+
+        // Transparent Screen Vision Consent Dialog (supports Android 14+ single-app or full-screen choice)
+        if (showScreenVisionConsentDialog) {
+            AlertDialog(
+                onDismissRequest = { showScreenVisionConsentDialog = false },
+                containerColor = DeepGlassSurface,
+                titleContentColor = NeonCyan,
+                textContentColor = StarlightWhite,
+                title = { Text("Enable Screen Vision?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Humera uses Android MediaProjection with a persistent capture notification to inspect your screen only when you ask (on-demand by default)."
+                        )
+                        Text(
+                            "• On Android 14+, you can choose either a single app or your full screen.\n• Banking, password, and FLAG_SECURE windows remain protected.\n• You can Pause or Stop Sharing anytime from the status bar or dashboard.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showScreenVisionConsentDialog = false
+                            launchAndroidMediaProjectionConsent()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = ObsidianVoid),
+                        modifier = Modifier.testTag("screen_vision_consent_continue")
+                    ) {
+                        Text("Continue to Android Picker")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showScreenVisionConsentDialog = false }) {
+                        Text("Cancel")
                     }
                 }
             )

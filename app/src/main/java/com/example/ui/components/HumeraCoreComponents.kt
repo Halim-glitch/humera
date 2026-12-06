@@ -104,9 +104,11 @@ fun HumeraHolographicCore(
 
     val (primaryGlow, secondaryGlow, tertiaryGlow) = when (state) {
         AssistantState.IDLE -> Triple(NeonCyan, ElectricBlue, SolarGold)
+        AssistantState.WAKE_DETECTED -> Triple(SolarGold, HoloMint, NeonCyan)
         AssistantState.CONNECTING -> Triple(SolarGold, NeonCyan, ElectricBlue)
         AssistantState.LISTENING -> Triple(HoloMint, NeonCyan, ElectricBlue)
         AssistantState.THINKING -> Triple(PlasmaViolet, NeonCyan, SolarGold)
+        AssistantState.SCREEN_VISION -> Triple(NeonCyan, SolarGold, HoloMint)
         AssistantState.EXECUTING -> Triple(ElectricBlue, HoloMint, NeonCyan)
         AssistantState.SPEAKING -> Triple(NeonCyan, PlasmaViolet, HoloMint)
         AssistantState.ERROR -> Triple(AlertCrimson, AmberWarning, AlertCrimson)
@@ -115,8 +117,10 @@ fun HumeraHolographicCore(
 
     val effectivePulse = if (state == AssistantState.IDLE && !idleAnimationEnabled) 0.5f else pulsePhase
     val reactiveBoost = when (state) {
+        AssistantState.WAKE_DETECTED -> 0.14f + effectivePulse * 0.16f
         AssistantState.LISTENING -> 0.08f + audioLevel.coerceIn(0f, 1f) * 0.22f
         AssistantState.SPEAKING -> 0.06f + effectivePulse * 0.14f
+        AssistantState.SCREEN_VISION -> 0.08f + effectivePulse * 0.14f
         AssistantState.CONNECTING -> 0.05f + effectivePulse * 0.12f
         AssistantState.ERROR -> 0.05f + effectivePulse * 0.12f
         else -> effectivePulse * 0.06f
@@ -124,9 +128,11 @@ fun HumeraHolographicCore(
 
     val stateLabel = when (state) {
         AssistantState.IDLE -> "TAP TO TALK"
+        AssistantState.WAKE_DETECTED -> "WAKE DETECTED"
         AssistantState.CONNECTING -> "CONNECTING"
         AssistantState.LISTENING -> "LISTENING"
         AssistantState.THINKING -> "THINKING"
+        AssistantState.SCREEN_VISION -> "SCREEN VISION"
         AssistantState.EXECUTING -> "EXECUTING"
         AssistantState.SPEAKING -> "SPEAKING"
         AssistantState.ERROR -> "ERROR"

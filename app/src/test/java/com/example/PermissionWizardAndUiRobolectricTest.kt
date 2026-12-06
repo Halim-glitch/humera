@@ -145,16 +145,17 @@ class PermissionWizardAndUiRobolectricTest {
             HumeraTheme {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     VoiceStudioSection(
-                        settings = HumeraSettings(ttsProvider = TtsProviderType.CLOUD_CHIRP3_HD.id),
+                        settings = HumeraSettings(ttsProvider = TtsProviderType.PREMIUM_NEURAL_VOICE.id),
                         voiceStatus = VoiceRuntimeStatus(
-                            activeProvider = TtsProviderType.CLOUD_CHIRP3_HD,
+                            activeProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
                             activeVoiceName = "Kore (Hindi)",
                             activeVoiceGender = VoiceGender.FEMALE,
                             activeLanguageTag = "hi-IN",
                             activeQualityTier = VoiceQualityTier.CHIRP3_HD_NEURAL,
                             activeCapabilities = VoiceCapabilities.CHIRP3_HD,
                             cloudProxyState = CloudTtsProxyState.NOT_CONFIGURED,
-                            fallbackNotice = "Cloud Chirp 3 HD backend proxy is not configured."
+                            fallbackNotice = "Premium Neural Voice requires your HTTPS Chirp 3 HD proxy URL.",
+                            offerLocalFallbackSwitch = true
                         ),
                         availableVoices = emptyList(),
                         installedEngines = emptyList(),
@@ -164,7 +165,8 @@ class PermissionWizardAndUiRobolectricTest {
                         onRefreshCloudVoices = { _, _ -> },
                         onPreviewVoice = { _, lang -> previewLang = lang },
                         onStopVoicePreview = {},
-                        onOpenInstallTtsVoicePack = {}
+                        onOpenInstallTtsVoicePack = {},
+                        onSwitchToLocalDeviceVoice = {}
                     )
                     BackgroundAssistantSection(
                         isForegroundServiceRunning = true,

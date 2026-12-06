@@ -8,11 +8,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -24,19 +26,241 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
+import com.example.accessibility.service.HumeraAccessibilityService
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
+import com.example.domain.models.ScreenVisionState
+import com.example.domain.models.ScreenVisionStatus
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 private const val TAG = "ScreenCaptureService"
 private const val CHANNEL_ID = "humera_screen_capture"
 private const val NOTIFICATION_ID = 2042
+private const val MIN_FRAME_INTERVAL_MS = 700L
+private const val LIVE_POLL_INTERVAL_MS = 2500L
+private const val MAX_LONG_EDGE_PX = 1080
+
+/**
+ * Abstraction over a single persistent display+reader pipeline so production uses Android's
+ * [MediaProjection.createVirtualDisplay] + [ImageReader] while JVM/Robolectric tests can verify
+ * single persistent VirtualDisplay reuse, resize rebuilds, throttling, and revocation cleanup.
+ */
+interface PersistentCapturePipeline {
+    val width: Int
+    val height: Int
+    fun acquireNextBitmap(onResult: (Bitmap?) -> Unit)
+    fun release()
+}
+
+interface ProjectionSessionHandle {
+    fun registerCallback(callback: MediaProjection.Callback, handler: Handler)
+    fun unregisterCallback(callback: MediaProjection.Callback)
+    fun stop()
+    fun unwrapMediaProjection(): MediaProjection?
+}
+
+class AndroidProjectionSessionHandle(
+    private val projection: MediaProjection
+) : ProjectionSessionHandle {
+    override fun registerCallback(callback: MediaProjection.Callback, handler: Handler) {
+        projection.registerCallback(callback, handler)
+    }
+
+    override fun unregisterCallback(callback: MediaProjection.Callback) {
+        projection.unregisterCallback(callback)
+    }
+
+    override fun stop() {
+        projection.stop()
+    }
+
+    override fun unwrapMediaProjection(): MediaProjection = projection
+}
+
+interface CapturePipelineFactory {
+    fun create(
+        projection: ProjectionSessionHandle,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        handler: Handler
+    ): PersistentCapturePipeline?
+}
+
+class AndroidPersistentCapturePipeline(
+    projection: MediaProjection,
+    override val width: Int,
+    override val height: Int,
+    densityDpi: Int,
+    private val handler: Handler
+) : PersistentCapturePipeline {
+
+    private val imageReader: ImageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+    private var virtualDisplay: VirtualDisplay? = null
+    private val pendingCallback = AtomicReference<((Bitmap?) -> Unit)?>(null)
+    private var released = false
+
+    init {
+        imageReader.setOnImageAvailableListener({ reader ->
+            val callback = pendingCallback.getAndSet(null)
+            val image = try {
+                reader.acquireLatestImage()
+            } catch (_: Exception) {
+                null
+            } ?: return@setOnImageAvailableListener
+
+            val bitmap = try {
+                if (callback == null || released) {
+                    null
+                } else {
+                    imageToSafeBitmap(image, width, height)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Bitmap conversion failed", e)
+                null
+            } finally {
+                try {
+                    image.close()
+                } catch (_: Exception) {
+                }
+            }
+
+            if (callback != null && !released) {
+                callback(bitmap)
+            } else if (bitmap != null && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }, handler)
+
+        // AUTO_MIRROR strictly respects FLAG_SECURE and never bypasses Android secure windows
+        virtualDisplay = projection.createVirtualDisplay(
+            "HumeraPersistentScreenVision",
+            width,
+            height,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader.surface,
+            null,
+            handler
+        )
+    }
+
+    override fun acquireNextBitmap(onResult: (Bitmap?) -> Unit) {
+        if (released || virtualDisplay == null) {
+            onResult(null)
+            return
+        }
+        // First try an already-buffered frame from the persistent ImageReader
+        val immediateImage = try {
+            imageReader.acquireLatestImage()
+        } catch (_: Exception) {
+            null
+        }
+        if (immediateImage != null) {
+            val bitmap = try {
+                imageToSafeBitmap(immediateImage, width, height)
+            } catch (e: Exception) {
+                Log.e(TAG, "Immediate bitmap conversion failed", e)
+                null
+            } finally {
+                try {
+                    immediateImage.close()
+                } catch (_: Exception) {
+                }
+            }
+            onResult(bitmap)
+            return
+        }
+        // Otherwise register single waiter on the persistent ImageReader listener
+        val previous = pendingCallback.getAndSet(onResult)
+        previous?.invoke(null)
+    }
+
+    override fun release() {
+        if (released) return
+        released = true
+        pendingCallback.getAndSet(null)?.invoke(null)
+        try {
+            imageReader.setOnImageAvailableListener(null, null)
+        } catch (_: Exception) {
+        }
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+        try {
+            imageReader.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        fun imageToSafeBitmap(image: Image, width: Int, height: Int): Bitmap? {
+            val plane = image.planes.firstOrNull() ?: return null
+            val buffer = plane.buffer ?: return null
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            if (pixelStride <= 0 || width <= 0 || height <= 0) return null
+            val rowPadding = (rowStride - pixelStride * width).coerceAtLeast(0)
+            val paddedWidth = width + (rowPadding / pixelStride)
+            val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            return try {
+                raw.copyPixelsFromBuffer(buffer)
+                if (paddedWidth != width) {
+                    val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
+                    raw.recycle()
+                    cropped
+                } else {
+                    raw
+                }
+            } catch (e: Exception) {
+                if (!raw.isRecycled) raw.recycle()
+                throw e
+            }
+        }
+    }
+}
+
+object DefaultCapturePipelineFactory : CapturePipelineFactory {
+    override fun create(
+        projection: ProjectionSessionHandle,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        handler: Handler
+    ): PersistentCapturePipeline? {
+        val rawProjection = projection.unwrapMediaProjection() ?: return null
+        return try {
+            AndroidPersistentCapturePipeline(rawProjection, width, height, densityDpi, handler)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create persistent VirtualDisplay pipeline", e)
+            null
+        }
+    }
+}
 
 object ScreenCaptureSessionHolder {
     @Volatile
     var activeService: ScreenCaptureService? = null
+
+    @Volatile
+    var pipelineFactoryOverride: CapturePipelineFactory? = null
 
     private val _isProjectionActive = MutableStateFlow(false)
     val isProjectionActive: StateFlow<Boolean> = _isProjectionActive.asStateFlow()
@@ -44,12 +268,55 @@ object ScreenCaptureSessionHolder {
     private val _lastTerminationReason = MutableStateFlow<String?>(null)
     val lastTerminationReason: StateFlow<String?> = _lastTerminationReason.asStateFlow()
 
-    internal fun setActive(active: Boolean, terminationReason: String? = null) {
+    private val _screenVisionStatus = MutableStateFlow(ScreenVisionStatus())
+    val screenVisionStatus: StateFlow<ScreenVisionStatus> = _screenVisionStatus.asStateFlow()
+
+    private val _virtualDisplayCreationCount = AtomicInteger(0)
+    val virtualDisplayCreationCount: Int
+        get() = _virtualDisplayCreationCount.get()
+
+    internal fun recordVirtualDisplayCreated(width: Int, height: Int) {
+        _virtualDisplayCreationCount.incrementAndGet()
+        _screenVisionStatus.value = _screenVisionStatus.value.copy(
+            resolutionLabel = "${width}x${height}"
+        )
+    }
+
+    internal fun updateStatus(transform: (ScreenVisionStatus) -> ScreenVisionStatus) {
+        _screenVisionStatus.value = transform(_screenVisionStatus.value)
+    }
+
+    internal fun setActive(
+        active: Boolean,
+        terminationReason: String? = null,
+        singleAppMode: Boolean = false
+    ) {
         _isProjectionActive.value = active
-        if (!active && terminationReason != null) {
-            _lastTerminationReason.value = terminationReason
-        } else if (active) {
+        if (!active) {
+            if (terminationReason != null) {
+                _lastTerminationReason.value = terminationReason
+            }
+            _screenVisionStatus.value = ScreenVisionStatus(
+                state = ScreenVisionState.OFF,
+                capturedAppLabel = "Not sharing",
+                lastFrameAtMs = _screenVisionStatus.value.lastFrameAtMs,
+                captureError = terminationReason,
+                isLiveSessionEnabled = false,
+                singleAppMode = false,
+                resolutionLabel = "",
+                framesCapturedCount = _screenVisionStatus.value.framesCapturedCount
+            )
+        } else {
             _lastTerminationReason.value = null
+            val activeApp = HumeraAccessibilityService.latestScreenContext.value?.applicationName
+                ?.takeIf { it.isNotBlank() }
+                ?: if (singleAppMode) "Selected App" else "Active Display"
+            _screenVisionStatus.value = _screenVisionStatus.value.copy(
+                state = ScreenVisionState.ACTIVE,
+                capturedAppLabel = activeApp,
+                captureError = null,
+                singleAppMode = singleAppMode
+            )
         }
     }
 
@@ -78,8 +345,11 @@ object ScreenCaptureSessionHolder {
 
     fun resetForTest() {
         activeService = null
+        pipelineFactoryOverride = null
         _isProjectionActive.value = false
         _lastTerminationReason.value = null
+        _screenVisionStatus.value = ScreenVisionStatus()
+        _virtualDisplayCreationCount.set(0)
     }
 }
 
@@ -88,12 +358,34 @@ class ScreenCaptureService : Service() {
     companion object {
         const val ACTION_START = "com.example.humera.SCREEN_CAPTURE_START"
         const val ACTION_STOP = "com.example.humera.SCREEN_CAPTURE_STOP"
+        const val ACTION_PAUSE = "com.example.humera.SCREEN_CAPTURE_PAUSE"
+        const val ACTION_RESUME = "com.example.humera.SCREEN_CAPTURE_RESUME"
+        const val ACTION_SET_LIVE_MODE = "com.example.humera.SCREEN_CAPTURE_SET_LIVE_MODE"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_LIVE_ENABLED = "live_enabled"
+        const val EXTRA_SINGLE_APP_MODE = "single_app_mode"
     }
 
-    private var mediaProjection: MediaProjection? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var mediaProjection: ProjectionSessionHandle? = null
+    internal var projectionCallback: MediaProjection.Callback? = null
+    private var persistentPipeline: PersistentCapturePipeline? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var isPaused: Boolean = false
+
+    @Volatile
+    private var liveModeEnabled: Boolean = false
+
+    @Volatile
+    private var lastFrameCapturedAtMs: Long = 0L
+
+    @Volatile
+    private var cachedRecentBitmap: Bitmap? = null
+
+    private var livePollingJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,6 +393,35 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopProjectionAndSelf("Screen sharing stopped by user.")
+                return START_NOT_STICKY
+            }
+            ACTION_PAUSE -> {
+                if (mediaProjection != null) {
+                    isPaused = true
+                    stopLivePolling()
+                    ScreenCaptureSessionHolder.updateStatus {
+                        it.copy(state = ScreenVisionState.PAUSED, isLiveSessionEnabled = false)
+                    }
+                    refreshNotification()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_RESUME -> {
+                if (mediaProjection != null && persistentPipeline != null) {
+                    isPaused = false
+                    ScreenCaptureSessionHolder.updateStatus {
+                        it.copy(state = ScreenVisionState.ACTIVE, captureError = null)
+                    }
+                    if (liveModeEnabled) {
+                        startLivePolling()
+                    }
+                    refreshNotification()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_SET_LIVE_MODE -> {
+                val enableLive = intent.getBooleanExtra(EXTRA_LIVE_ENABLED, false)
+                setLiveVisionMode(enableLive)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -111,13 +432,14 @@ class ScreenCaptureService : Service() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
+                val singleAppMode = intent.getBooleanExtra(EXTRA_SINGLE_APP_MODE, false)
 
                 if (resultData == null) {
                     stopProjectionAndSelf("Missing MediaProjection user consent token.")
                     return START_NOT_STICKY
                 }
 
-                val notification = buildNotification()
+                val notification = buildNotification(paused = false, live = false)
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(
@@ -136,25 +458,14 @@ class ScreenCaptureService : Service() {
 
                 try {
                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    releasePersistentPipeline()
                     mediaProjection?.stop()
                     val projection = mpm.getMediaProjection(resultCode, resultData)
-                    projection?.registerCallback(object : MediaProjection.Callback() {
-                        override fun onStop() {
-                            Log.i(TAG, "MediaProjection session revoked or stopped by system")
-                            mediaProjection = null
-                            ScreenCaptureSessionHolder.activeService = null
-                            ScreenCaptureSessionHolder.setActive(false, "Screen capture permission was revoked or ended.")
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf()
-                        }
-
-                        override fun onCapturedContentResize(width: Int, height: Int) {
-                            Log.d(TAG, "Captured display resized to ${width}x${height}")
-                        }
-                    }, mainHandler)
-                    mediaProjection = projection
-                    ScreenCaptureSessionHolder.activeService = if (projection != null) this else null
-                    ScreenCaptureSessionHolder.setActive(projection != null)
+                    if (projection == null) {
+                        stopProjectionAndSelf("MediaProjection consent was not granted.")
+                        return START_NOT_STICKY
+                    }
+                    attachProjection(projection, singleAppMode)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to initialize MediaProjection", e)
                     stopProjectionAndSelf("MediaProjection initialization failed.")
@@ -167,6 +478,125 @@ class ScreenCaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    internal fun attachProjection(projection: MediaProjection, singleAppMode: Boolean = false): Boolean {
+        return attachProjectionHandle(AndroidProjectionSessionHandle(projection), singleAppMode)
+    }
+
+    /**
+     * Attaches a granted [ProjectionSessionHandle] and builds ONE persistent [VirtualDisplay] +
+     * [ImageReader] that stays alive for the whole session (rebuilt only on rotation/resize).
+     */
+    internal fun attachProjectionHandle(projection: ProjectionSessionHandle, singleAppMode: Boolean = false): Boolean {
+        releasePersistentPipeline()
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                Log.i(TAG, "MediaProjection session revoked or stopped by system")
+                HumeraDiagnosticsLogger.log(
+                    DiagnosticEventType.SCREEN_PROJECTION_REVOKED,
+                    "MediaProjection revoked or stopped by system"
+                )
+                stopProjectionAndSelf("Screen capture permission was revoked or ended.")
+            }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                Log.d(TAG, "Captured display resized to ${width}x${height}")
+                handleSurfaceResize(width, height)
+            }
+
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                if (!isVisible && !isPaused) {
+                    ScreenCaptureSessionHolder.updateStatus {
+                        it.copy(
+                            state = ScreenVisionState.PAUSED,
+                            captureError = "Captured window is currently hidden."
+                        )
+                    }
+                } else if (isVisible && !isPaused && mediaProjection != null) {
+                    ScreenCaptureSessionHolder.updateStatus {
+                        it.copy(state = ScreenVisionState.ACTIVE, captureError = null)
+                    }
+                }
+            }
+        }
+        projectionCallback = callback
+        projection.registerCallback(callback, mainHandler)
+        mediaProjection = projection
+        isPaused = false
+        liveModeEnabled = false
+
+        val (width, height, density) = resolveCaptureDimensions()
+        val created = createOrRebuildPersistentPipeline(projection, width, height, density)
+        if (!created) {
+            stopProjectionAndSelf("Unable to create persistent VirtualDisplay for Screen Vision.")
+            return false
+        }
+
+        ScreenCaptureSessionHolder.activeService = this
+        ScreenCaptureSessionHolder.setActive(active = true, singleAppMode = singleAppMode)
+        HumeraDiagnosticsLogger.log(
+            type = DiagnosticEventType.SCREEN_PROJECTION_STARTED,
+            message = "Persistent Screen Vision projection active",
+            metadata = mapOf("resolution" to "${width}x${height}", "singleApp" to singleAppMode.toString())
+        )
+        return true
+    }
+
+    internal fun handleSurfaceResize(rawWidth: Int, rawHeight: Int) {
+        val projection = mediaProjection ?: return
+        if (rawWidth <= 0 || rawHeight <= 0) return
+        val (targetW, targetH) = clampCaptureSize(rawWidth, rawHeight)
+        val current = persistentPipeline
+        if (current != null && current.width == targetW && current.height == targetH) {
+            return
+        }
+        val density = resources.displayMetrics.densityDpi
+        createOrRebuildPersistentPipeline(projection, targetW, targetH, density)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val projection = mediaProjection ?: return
+        val (width, height, density) = resolveCaptureDimensions()
+        val current = persistentPipeline
+        if (current == null || current.width != width || current.height != height) {
+            createOrRebuildPersistentPipeline(projection, width, height, density)
+        }
+    }
+
+    private fun createOrRebuildPersistentPipeline(
+        projection: ProjectionSessionHandle,
+        width: Int,
+        height: Int,
+        density: Int
+    ): Boolean {
+        releasePersistentPipeline()
+        val factory = ScreenCaptureSessionHolder.pipelineFactoryOverride ?: DefaultCapturePipelineFactory
+        val pipeline = factory.create(projection, width, height, density, mainHandler) ?: return false
+        persistentPipeline = pipeline
+        ScreenCaptureSessionHolder.recordVirtualDisplayCreated(width, height)
+        return true
+    }
+
+    private fun releasePersistentPipeline() {
+        try {
+            persistentPipeline?.release()
+        } catch (_: Exception) {
+        }
+        persistentPipeline = null
+        clearCachedBitmap()
+    }
+
+    private fun clearCachedBitmap() {
+        val prev = cachedRecentBitmap
+        cachedRecentBitmap = null
+        if (prev != null && !prev.isRecycled) {
+            try {
+                prev.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun resolveCaptureDimensions(): Triple<Int, Int, Int> {
         val dm = resources.displayMetrics
         val (fullW, fullH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -176,114 +606,163 @@ class ScreenCaptureService : Service() {
         } else {
             dm.widthPixels to dm.heightPixels
         }
-        val targetW = (fullW / 2).coerceIn(360, 1080)
-        val targetH = (fullH / 2).coerceIn(360, 1920)
-        return Triple(targetW, targetH, dm.densityDpi)
+        val (targetW, targetH) = clampCaptureSize(fullW.coerceAtLeast(360), fullH.coerceAtLeast(360))
+        return Triple(targetW, targetH, dm.densityDpi.coerceAtLeast(160))
     }
 
-    suspend fun captureSingleFrame(): Bitmap? = suspendCancellableCoroutine { cont ->
-        val projection = mediaProjection
-        if (projection == null || !ScreenCaptureSessionHolder.isProjectionActive.value) {
-            cont.resume(null)
-            return@suspendCancellableCoroutine
+    private fun clampCaptureSize(rawWidth: Int, rawHeight: Int): Pair<Int, Int> {
+        val scaledW = (rawWidth / 2).coerceAtLeast(360)
+        val scaledH = (rawHeight / 2).coerceAtLeast(360)
+        val maxEdge = maxOf(scaledW, scaledH)
+        return if (maxEdge <= MAX_LONG_EDGE_PX) {
+            scaledW to scaledH
+        } else {
+            val ratio = MAX_LONG_EDGE_PX.toFloat() / maxEdge.toFloat()
+            (scaledW * ratio).toInt().coerceAtLeast(360) to (scaledH * ratio).toInt().coerceAtLeast(360)
         }
+    }
 
-        val (width, height, density) = resolveCaptureDimensions()
-        val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        var virtualDisplay: VirtualDisplay? = null
-        var finished = false
-        var timeoutRunnable: Runnable? = null
-
-        fun cleanup() {
-            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            timeoutRunnable = null
-            try {
-                virtualDisplay?.release()
-            } catch (_: Exception) {
-            }
-            virtualDisplay = null
-            try {
-                imageReader.close()
-            } catch (_: Exception) {
-            }
+    fun setLiveVisionMode(enabled: Boolean) {
+        liveModeEnabled = enabled && mediaProjection != null && !isPaused
+        ScreenCaptureSessionHolder.updateStatus {
+            it.copy(isLiveSessionEnabled = liveModeEnabled)
         }
+        if (liveModeEnabled) {
+            startLivePolling()
+        } else {
+            stopLivePolling()
+        }
+        refreshNotification()
+    }
 
-        imageReader.setOnImageAvailableListener({ reader ->
-            if (finished) return@setOnImageAvailableListener
-            val image = try {
-                reader.acquireLatestImage()
-            } catch (_: Exception) {
-                null
-            } ?: return@setOnImageAvailableListener
-
-            finished = true
-            val bitmap = try {
-                val plane = image.planes[0]
-                val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
-                val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * width
-                val paddedWidth = width + (rowPadding / pixelStride)
-                val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-                raw.copyPixelsFromBuffer(buffer)
-                if (paddedWidth != width) {
-                    val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
-                    raw.recycle()
-                    cropped
-                } else {
-                    raw
+    private fun startLivePolling() {
+        stopLivePolling()
+        livePollingJob = serviceScope.launch {
+            while (isActive && liveModeEnabled && !isPaused && mediaProjection != null) {
+                val frame = captureSingleFrame(forceFresh = true)
+                if (frame != null && !frame.isRecycled) {
+                    // Keep only latest snapshot cached cleanly; previous is recycled inside captureSingleFrame
+                    frame.recycle()
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Bitmap conversion failed", e)
-                null
-            } finally {
-                image.close()
-                cleanup()
+                delay(LIVE_POLL_INTERVAL_MS)
             }
-            if (cont.isActive) cont.resume(bitmap)
-        }, mainHandler)
+        }
+    }
 
-        try {
-            // AUTO_MIRROR strictly respects FLAG_SECURE and never bypasses Android secure windows
-            virtualDisplay = projection.createVirtualDisplay(
-                "HumeraScreenVision",
-                width,
-                height,
-                density,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader.surface,
-                null,
-                mainHandler
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "VirtualDisplay creation failed", e)
-            cleanup()
-            if (cont.isActive) cont.resume(null)
-            return@suspendCancellableCoroutine
+    private fun stopLivePolling() {
+        livePollingJob?.cancel()
+        livePollingJob = null
+    }
+
+    /**
+     * Captures a frame from the SINGLE persistent [VirtualDisplay] + [ImageReader] without
+     * recreating either resource. Applies throttling and respects pause/revocation states.
+     */
+    suspend fun captureSingleFrame(forceFresh: Boolean = false): Bitmap? {
+        val pipeline = persistentPipeline
+        if (mediaProjection == null || pipeline == null || !ScreenCaptureSessionHolder.isProjectionActive.value || isPaused) {
+            return null
         }
 
-        val timeout = Runnable {
-            if (!finished) {
+        val now = System.currentTimeMillis()
+        if (!forceFresh && (now - lastFrameCapturedAtMs) < MIN_FRAME_INTERVAL_MS) {
+            val cached = cachedRecentBitmap
+            if (cached != null && !cached.isRecycled) {
+                return cached.copy(Bitmap.Config.ARGB_8888, false)
+            }
+        }
+
+        val captured = suspendCancellableCoroutine<Bitmap?> { cont: CancellableContinuation<Bitmap?> ->
+            var finished = false
+            val timeoutRunnable = Runnable {
+                if (!finished) {
+                    finished = true
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+            mainHandler.postDelayed(timeoutRunnable, 2500L)
+
+            cont.invokeOnCancellation {
                 finished = true
-                cleanup()
-                if (cont.isActive) cont.resume(null)
+                mainHandler.removeCallbacks(timeoutRunnable)
+            }
+
+            pipeline.acquireNextBitmap { bitmap ->
+                if (!finished) {
+                    finished = true
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    if (cont.isActive) cont.resume(bitmap)
+                } else if (bitmap != null && !bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
             }
         }
-        timeoutRunnable = timeout
-        mainHandler.postDelayed(timeout, 3000L)
 
-        cont.invokeOnCancellation {
-            finished = true
-            cleanup()
+        if (captured == null) {
+            ScreenCaptureSessionHolder.updateStatus {
+                it.copy(captureError = "No new visual frame available from display surface.")
+            }
+            return null
         }
+
+        val captureTs = System.currentTimeMillis()
+        lastFrameCapturedAtMs = captureTs
+        val activeAppLabel = HumeraAccessibilityService.latestScreenContext.value?.applicationName
+            ?.takeIf { it.isNotBlank() }
+            ?: ScreenCaptureSessionHolder.screenVisionStatus.value.capturedAppLabel
+
+        val isSecureBlackout = ScreenCaptureSessionHolder.isFrameLikelySecureBlackout(captured)
+        if (!isSecureBlackout) {
+            // Keep a throttled copy safely managed in cache
+            clearCachedBitmap()
+            cachedRecentBitmap = try {
+                captured.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        ScreenCaptureSessionHolder.updateStatus { status ->
+            status.copy(
+                capturedAppLabel = activeAppLabel,
+                lastFrameAtMs = captureTs,
+                captureError = if (isSecureBlackout) {
+                    "Protected window (FLAG_SECURE) blocked visual capture."
+                } else {
+                    null
+                },
+                framesCapturedCount = status.framesCapturedCount + 1
+            )
+        }
+
+        HumeraDiagnosticsLogger.log(
+            type = DiagnosticEventType.SCREEN_FRAME_CAPTURED,
+            message = if (isSecureBlackout) "Captured protected FLAG_SECURE blackout frame" else "Captured screen vision frame",
+            metadata = mapOf(
+                "size" to "${captured.width}x${captured.height}",
+                "secureBlackout" to isSecureBlackout.toString(),
+                "virtualDisplaysCreated" to ScreenCaptureSessionHolder.virtualDisplayCreationCount.toString()
+            )
+        )
+        return captured
     }
 
     private fun stopProjectionAndSelf(reason: String) {
+        stopLivePolling()
+        isPaused = false
+        liveModeEnabled = false
+        releasePersistentPipeline()
+        val projection = mediaProjection
+        val callback = projectionCallback
+        mediaProjection = null
+        projectionCallback = null
         try {
-            mediaProjection?.stop()
+            if (projection != null && callback != null) {
+                projection.unregisterCallback(callback)
+            }
+            projection?.stop()
         } catch (_: Exception) {
         }
-        mediaProjection = null
         ScreenCaptureSessionHolder.activeService = null
         ScreenCaptureSessionHolder.setActive(false, reason)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -296,17 +775,31 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        stopLivePolling()
+        releasePersistentPipeline()
         ScreenCaptureSessionHolder.activeService = null
         ScreenCaptureSessionHolder.setActive(false, "Screen capture service destroyed.")
         try {
-            mediaProjection?.stop()
+            val projection = mediaProjection
+            val callback = projectionCallback
+            if (projection != null && callback != null) {
+                projection.unregisterCallback(callback)
+            }
+            projection?.stop()
         } catch (_: Exception) {
         }
         mediaProjection = null
+        projectionCallback = null
+        serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun buildNotification(): Notification {
+    private fun refreshNotification() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(NOTIFICATION_ID, buildNotification(paused = isPaused, live = liveModeEnabled))
+    }
+
+    private fun buildNotification(paused: Boolean, live: Boolean): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -322,19 +815,40 @@ class ScreenCaptureService : Service() {
             Intent(this, ScreenCaptureService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val pauseResumeIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, ScreenCaptureService::class.java).setAction(if (paused) ACTION_RESUME else ACTION_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val openIntent = PendingIntent.getActivity(
             this,
             2,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val title = when {
+            paused -> "Humera Screen Vision Paused"
+            live -> "Humera Live Screen Vision Active"
+            else -> "Humera Screen Vision Ready"
+        }
+        val body = when {
+            paused -> "Screen sharing is paused. Tap Resume or Stop Sharing."
+            live -> "Low-frequency live screen vision active. Secure windows stay protected."
+            else -> "On-demand persistent screen capture ready. Secure windows stay protected."
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("Humera Screen Vision Active")
-            .setContentText("On-demand screen analysis ready. Secure windows stay protected.")
+            .setContentTitle(title)
+            .setContentText(body)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Stop Sharing", stopIntent)
+            .addAction(
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (paused) "Resume" else "Pause",
+                pauseResumeIntent
+            )
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Sharing", stopIntent)
             .build()
     }
 }

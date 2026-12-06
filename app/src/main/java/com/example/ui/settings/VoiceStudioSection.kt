@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,7 +82,10 @@ fun VoiceStudioSection(
     onRefreshCloudVoices: (proxyUrl: String, authToken: String) -> Unit,
     onPreviewVoice: (VoiceProfile?, String) -> Unit,
     onStopVoicePreview: () -> Unit,
-    onOpenInstallTtsVoicePack: () -> Unit
+    onOpenInstallTtsVoicePack: () -> Unit,
+    onSwitchToLocalDeviceVoice: () -> Unit = {
+        onUpdateSettings { it.copy(ttsProvider = TtsProviderType.LOCAL_DEVICE_VOICE.id, selectedVoiceId = "") }
+    }
 ) {
     val activeProviderPref = TtsProviderType.fromId(settings.ttsProvider)
     val selectedGender = VoiceGender.fromId(settings.selectedVoiceGender)
@@ -91,11 +95,7 @@ fun VoiceStudioSection(
     val matchingVoices = remember(availableVoices, settings.selectedVoiceLanguage, selectedGender, activeProviderPref) {
         val langPrefix = settings.selectedVoiceLanguage.substringBefore('-').lowercase()
         availableVoices.filter { voice ->
-            val providerMatch = when (activeProviderPref) {
-                TtsProviderType.CLOUD_CHIRP3_HD -> voice.provider == TtsProviderType.CLOUD_CHIRP3_HD
-                TtsProviderType.ANDROID_SYSTEM_TTS -> voice.provider == TtsProviderType.ANDROID_SYSTEM_TTS
-                TtsProviderType.AUTO_NEURAL_WITH_FALLBACK -> true
-            }
+            val providerMatch = voice.provider == activeProviderPref
             val langMatch = voice.localeTag.lowercase().startsWith(langPrefix)
             providerMatch && langMatch
         }.sortedWith(
@@ -122,7 +122,7 @@ fun VoiceStudioSection(
             Text(
                 text = voiceStatus.activeQualityTier.label,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (voiceStatus.activeProvider == TtsProviderType.CLOUD_CHIRP3_HD) HoloMint else NeonCyan
+                color = if (voiceStatus.activeProvider == TtsProviderType.PREMIUM_NEURAL_VOICE) HoloMint else NeonCyan
             )
         }
 
@@ -132,21 +132,47 @@ fun VoiceStudioSection(
             style = MaterialTheme.typography.bodySmall,
             color = StarlightWhite
         )
+
         if (!voiceStatus.fallbackNotice.isNullOrBlank()) {
             Spacer(Modifier.height(6.dp))
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(AmberWarning.copy(alpha = 0.14f))
-                    .border(1.dp, AmberWarning.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                    .padding(10.dp)
+                    .background(
+                        if (voiceStatus.offerLocalFallbackSwitch) AlertCrimson.copy(alpha = 0.14f)
+                        else AmberWarning.copy(alpha = 0.14f)
+                    )
+                    .border(
+                        1.dp,
+                        if (voiceStatus.offerLocalFallbackSwitch) AlertCrimson.copy(alpha = 0.55f)
+                        else AmberWarning.copy(alpha = 0.45f),
+                        RoundedCornerShape(10.dp)
+                    )
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = voiceStatus.fallbackNotice,
                     style = MaterialTheme.typography.bodySmall,
-                    color = AmberWarning
+                    color = if (voiceStatus.offerLocalFallbackSwitch) AlertCrimson else AmberWarning
                 )
+                if (voiceStatus.offerLocalFallbackSwitch) {
+                    Button(
+                        onClick = onSwitchToLocalDeviceVoice,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonCyan,
+                            contentColor = ObsidianVoid
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("switch_to_local_voice_button")
+                    ) {
+                        Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Switch to Local Device Voice")
+                    }
+                }
             }
         }
         if (!voiceStudioBanner.isNullOrBlank()) {
@@ -154,9 +180,35 @@ fun VoiceStudioSection(
             Text(voiceStudioBanner, style = MaterialTheme.typography.bodySmall, color = NeonCyan)
         }
 
-        // 1. Voice Provider Selection
+        // Live Latency & Quality Telemetry
+        voiceStatus.lastMetrics?.let { metrics ->
+            Spacer(Modifier.height(8.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ObsidianVoid.copy(alpha = 0.72f))
+                    .border(1.dp, GlassBorderSubtle, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text("VOICE LATENCY TELEMETRY", style = MaterialTheme.typography.labelSmall, color = NeonCyan)
+                Text(
+                    text = "Provider: ${metrics.actualProviderUsed} • Voice: ${metrics.actualVoiceUsed.ifBlank { "default" }}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StarlightWhite
+                )
+                Text(
+                    text = "TTFA: ${metrics.timeToFirstAudioMs?.let { "${it}ms" } ?: "—"} • Synthesis: ${metrics.totalSynthesisLatencyMs?.let { "${it}ms" } ?: "—"} • Chunks: ${metrics.chunkCount}${metrics.sampleRateHertz?.let { " • ${it}Hz" } ?: ""}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedSlate
+                )
+            }
+        }
+
+        // 1. Explicit Two-Mode Voice Provider Selection
         Spacer(Modifier.height(12.dp))
-        Text("TTS VOICE ENGINE PROVIDER", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+        Text("VOICE ARCHITECTURE MODE", style = MaterialTheme.typography.labelSmall, color = MutedSlate)
         Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -165,13 +217,12 @@ fun VoiceStudioSection(
             TtsProviderType.entries.forEach { provider ->
                 StudioPill(
                     label = when (provider) {
-                        TtsProviderType.AUTO_NEURAL_WITH_FALLBACK -> "Auto (Chirp 3 HD -> Local)"
-                        TtsProviderType.CLOUD_CHIRP3_HD -> "Chirp 3 HD Proxy"
-                        TtsProviderType.ANDROID_SYSTEM_TTS -> "Local Android TTS"
+                        TtsProviderType.PREMIUM_NEURAL_VOICE -> "Premium Neural (Chirp 3 HD)"
+                        TtsProviderType.LOCAL_DEVICE_VOICE -> "Local Device Voice"
                     },
                     selected = activeProviderPref == provider,
                     accent = SolarGold,
-                    onClick = { onUpdateSettings { it.copy(ttsProvider = provider.id) } },
+                    onClick = { onUpdateSettings { it.copy(ttsProvider = provider.id, selectedVoiceId = "") } },
                     modifier = Modifier.testTag("voice_provider_${provider.id.lowercase()}")
                 )
             }
@@ -180,7 +231,7 @@ fun VoiceStudioSection(
         Text(activeProviderPref.summary, style = MaterialTheme.typography.bodySmall, color = MutedSlate)
 
         // 2. Secure HTTPS Cloud Chirp 3 HD Backend Proxy Setup
-        if (activeProviderPref != TtsProviderType.ANDROID_SYSTEM_TTS) {
+        if (activeProviderPref == TtsProviderType.PREMIUM_NEURAL_VOICE) {
             Spacer(Modifier.height(10.dp))
             Column(
                 modifier = Modifier
@@ -264,7 +315,7 @@ fun VoiceStudioSection(
                     }
                 }
                 Text(
-                    text = "Security: Zero GCP service-account keys are bundled in this APK. Without a configured HTTPS proxy, Humera honestly falls back to your best local Android TTS voice.",
+                    text = "Strict Premium Guarantee: Zero GCP credentials are bundled in this APK. If the HTTPS proxy is unavailable, Humera reports the exact error instead of silently downgrading to robotic local TTS.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedSlate
                 )
@@ -336,7 +387,11 @@ fun VoiceStudioSection(
         Spacer(Modifier.height(6.dp))
         if (matchingVoices.isEmpty()) {
             Text(
-                text = "No individual voice profiles enumerated yet for ${settings.selectedVoiceLanguage}. Tap Install Android Voice Packs below or configure the Chirp 3 HD proxy.",
+                text = if (activeProviderPref == TtsProviderType.PREMIUM_NEURAL_VOICE) {
+                    "No Chirp 3 HD voices loaded for ${settings.selectedVoiceLanguage}. Configure your HTTPS proxy above and tap Save & Load."
+                } else {
+                    "No individual local voice profiles enumerated yet for ${settings.selectedVoiceLanguage}. Tap Install Local Voice Packs below."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MutedSlate
             )
@@ -359,7 +414,7 @@ fun VoiceStudioSection(
                                 onUpdateSettings {
                                     it.copy(
                                         selectedVoiceId = voice.id,
-                                        selectedVoiceGender = voice.gender.id,
+                                        selectedVoiceGender = if (voice.gender == VoiceGender.UNKNOWN) it.selectedVoiceGender else voice.gender.id,
                                         selectedVoiceLanguage = voice.localeTag
                                     )
                                 }

@@ -39,7 +39,7 @@ class VoiceStudioAndTtsAuditTest {
         VoiceProfile(
             id = "hi-IN-Chirp3-HD-Kore",
             displayName = "Kore (Hindi)",
-            provider = TtsProviderType.CLOUD_CHIRP3_HD,
+            provider = TtsProviderType.PREMIUM_NEURAL_VOICE,
             gender = VoiceGender.FEMALE,
             localeTag = "hi-IN",
             languageLabel = "Hindi (India)",
@@ -51,7 +51,7 @@ class VoiceStudioAndTtsAuditTest {
         VoiceProfile(
             id = "hi-IN-Chirp3-HD-Charon",
             displayName = "Charon (Hindi)",
-            provider = TtsProviderType.CLOUD_CHIRP3_HD,
+            provider = TtsProviderType.PREMIUM_NEURAL_VOICE,
             gender = VoiceGender.MALE,
             localeTag = "hi-IN",
             languageLabel = "Hindi (India)",
@@ -63,7 +63,7 @@ class VoiceStudioAndTtsAuditTest {
         VoiceProfile(
             id = "en-IN-Chirp3-HD-Aoede",
             displayName = "Aoede (English India)",
-            provider = TtsProviderType.CLOUD_CHIRP3_HD,
+            provider = TtsProviderType.PREMIUM_NEURAL_VOICE,
             gender = VoiceGender.FEMALE,
             localeTag = "en-IN",
             languageLabel = "English (India)",
@@ -78,7 +78,7 @@ class VoiceStudioAndTtsAuditTest {
         VoiceProfile(
             id = "en-in-x-ene-local",
             displayName = "English (India) • Female",
-            provider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            provider = TtsProviderType.LOCAL_DEVICE_VOICE,
             gender = VoiceGender.FEMALE,
             localeTag = "en-IN",
             languageLabel = "English (India)",
@@ -90,7 +90,7 @@ class VoiceStudioAndTtsAuditTest {
         VoiceProfile(
             id = "en-in-x-end-male-local",
             displayName = "English (India) • Male",
-            provider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            provider = TtsProviderType.LOCAL_DEVICE_VOICE,
             gender = VoiceGender.MALE,
             localeTag = "en-IN",
             languageLabel = "English (India)",
@@ -102,7 +102,7 @@ class VoiceStudioAndTtsAuditTest {
         VoiceProfile(
             id = "hi-in-x-hia-local",
             displayName = "Hindi (India) • Female",
-            provider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            provider = TtsProviderType.LOCAL_DEVICE_VOICE,
             gender = VoiceGender.FEMALE,
             localeTag = "hi-IN",
             languageLabel = "Hindi (India)",
@@ -129,7 +129,7 @@ class VoiceStudioAndTtsAuditTest {
     fun voiceSelector_defaultsToFemaleRespectsMaleAndNeverSilentlyUsesEnglishForBengali() {
         // Default female selection on local Android TTS
         val defaultPick = VoiceCatalogSelector.selectBestVoice(
-            preferredProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            preferredProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
             preferredVoiceId = "",
             preferredGender = VoiceGender.FEMALE,
             targetLanguageTag = "en-IN",
@@ -144,7 +144,7 @@ class VoiceStudioAndTtsAuditTest {
 
         // Switching to Male selects male voice
         val malePick = VoiceCatalogSelector.selectBestVoice(
-            preferredProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            preferredProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
             preferredVoiceId = "",
             preferredGender = VoiceGender.MALE,
             targetLanguageTag = "en-IN",
@@ -158,7 +158,7 @@ class VoiceStudioAndTtsAuditTest {
 
         // Missing Bengali voice pack MUST NOT silently read Bengali with an English voice!
         val missingBengali = VoiceCatalogSelector.selectBestVoice(
-            preferredProvider = TtsProviderType.ANDROID_SYSTEM_TTS,
+            preferredProvider = TtsProviderType.LOCAL_DEVICE_VOICE,
             preferredVoiceId = "",
             preferredGender = VoiceGender.FEMALE,
             targetLanguageTag = "bn-IN",
@@ -175,9 +175,10 @@ class VoiceStudioAndTtsAuditTest {
     }
 
     @Test
-    fun voiceSelector_handlesInvalidVoiceIdAndCloudUnconfiguredFallbackHonestly() {
-        val fallbackFromCloud = VoiceCatalogSelector.selectBestVoice(
-            preferredProvider = TtsProviderType.CLOUD_CHIRP3_HD,
+    fun voiceSelector_enforcesStrictPremiumNonFallbackAndMigratesLegacyProviderIds() {
+        // Strict rule: PREMIUM_NEURAL_VOICE NEVER silently downgrades to LOCAL_DEVICE_VOICE
+        val unconfiguredPremium = VoiceCatalogSelector.selectBestVoice(
+            preferredProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
             preferredVoiceId = "non-existent-voice-999",
             preferredGender = VoiceGender.FEMALE,
             targetLanguageTag = "hi-IN",
@@ -186,14 +187,16 @@ class VoiceStudioAndTtsAuditTest {
             isCloudConfigured = false,
             isOnline = true
         )
-        assertEquals(TtsProviderType.ANDROID_SYSTEM_TTS, fallbackFromCloud.resolvedProvider)
-        assertEquals("hi-in-x-hia-local", fallbackFromCloud.selectedVoice?.id)
-        assertNotNull(fallbackFromCloud.fallbackNotice)
-        assertTrue(fallbackFromCloud.fallbackNotice!!.contains("not configured", ignoreCase = true))
+        assertEquals(TtsProviderType.PREMIUM_NEURAL_VOICE, unconfiguredPremium.resolvedProvider)
+        assertNull(unconfiguredPremium.selectedVoice)
+        assertFalse(unconfiguredPremium.isLanguageSupported)
+        assertTrue(unconfiguredPremium.offerLocalFallbackSwitch)
+        assertNotNull(unconfiguredPremium.fallbackNotice)
+        assertTrue(unconfiguredPremium.fallbackNotice!!.contains("proxy", ignoreCase = true))
 
-        // When Cloud Chirp 3 HD proxy IS configured and online, selects Chirp 3 HD female Hindi voice
+        // When Premium Neural Voice proxy IS configured and online, selects Chirp 3 HD female Hindi voice
         val cloudPick = VoiceCatalogSelector.selectBestVoice(
-            preferredProvider = TtsProviderType.AUTO_NEURAL_WITH_FALLBACK,
+            preferredProvider = TtsProviderType.PREMIUM_NEURAL_VOICE,
             preferredVoiceId = "",
             preferredGender = VoiceGender.FEMALE,
             targetLanguageTag = "hi-IN",
@@ -202,9 +205,16 @@ class VoiceStudioAndTtsAuditTest {
             isCloudConfigured = true,
             isOnline = true
         )
-        assertEquals(TtsProviderType.CLOUD_CHIRP3_HD, cloudPick.resolvedProvider)
+        assertEquals(TtsProviderType.PREMIUM_NEURAL_VOICE, cloudPick.resolvedProvider)
         assertEquals("hi-IN-Chirp3-HD-Kore", cloudPick.selectedVoice?.id)
+        assertTrue(cloudPick.isLanguageSupported)
+        assertFalse(cloudPick.offerLocalFallbackSwitch)
         assertNull(cloudPick.fallbackNotice)
+
+        // Legacy persisted provider IDs migrate cleanly without breaking existing users
+        assertEquals(TtsProviderType.PREMIUM_NEURAL_VOICE, TtsProviderType.fromId("CLOUD_CHIRP3_HD"))
+        assertEquals(TtsProviderType.LOCAL_DEVICE_VOICE, TtsProviderType.fromId("ANDROID_SYSTEM_TTS"))
+        assertEquals(TtsProviderType.LOCAL_DEVICE_VOICE, TtsProviderType.fromId("AUTO_NEURAL_WITH_FALLBACK"))
     }
 
     @Test
@@ -344,7 +354,7 @@ class VoiceStudioAndTtsAuditTest {
 
         repo.updateSettings {
             it.copy(
-                ttsProvider = TtsProviderType.CLOUD_CHIRP3_HD.id,
+                ttsProvider = TtsProviderType.PREMIUM_NEURAL_VOICE.id,
                 selectedVoiceId = "hi-IN-Chirp3-HD-Kore",
                 selectedVoiceGender = VoiceGender.FEMALE.id,
                 selectedVoiceLanguage = "hi-IN",
@@ -356,7 +366,7 @@ class VoiceStudioAndTtsAuditTest {
         }
 
         val reloaded = repo.settingsFlow.first()
-        assertEquals(TtsProviderType.CLOUD_CHIRP3_HD.id, reloaded.ttsProvider)
+        assertEquals(TtsProviderType.PREMIUM_NEURAL_VOICE.id, reloaded.ttsProvider)
         assertEquals("hi-IN-Chirp3-HD-Kore", reloaded.selectedVoiceId)
         assertEquals(VoiceGender.FEMALE.id, reloaded.selectedVoiceGender)
         assertEquals("hi-IN", reloaded.selectedVoiceLanguage)

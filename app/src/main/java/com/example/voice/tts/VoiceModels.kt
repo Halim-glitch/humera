@@ -3,26 +3,24 @@ package com.example.voice.tts
 import java.util.Locale
 
 enum class TtsProviderType(val id: String, val displayName: String, val summary: String) {
-    AUTO_NEURAL_WITH_FALLBACK(
-        id = "AUTO_NEURAL_WITH_FALLBACK",
-        displayName = "Auto (Chirp 3 HD Proxy -> Local)",
-        summary = "Uses Google Cloud Chirp 3 HD via your HTTPS proxy when configured and online, with automatic local Android TTS fallback."
+    PREMIUM_NEURAL_VOICE(
+        id = "PREMIUM_NEURAL_VOICE",
+        displayName = "Premium Neural Voice (Chirp 3 HD)",
+        summary = "Human-like Google Cloud Chirp 3 HD neural voices via your secure HTTPS backend proxy (zero GCP keys in APK). Never silently downgrades to robotic local TTS."
     ),
-    CLOUD_CHIRP3_HD(
-        id = "CLOUD_CHIRP3_HD",
-        displayName = "Google Cloud Chirp 3 HD (Proxy)",
-        summary = "Natural human-like neural voices via your secure HTTPS backend proxy (no GCP credentials stored in APK)."
-    ),
-    ANDROID_SYSTEM_TTS(
-        id = "ANDROID_SYSTEM_TTS",
-        displayName = "Local Android System TTS",
-        summary = "100% on-device Android TTS engine using the highest-quality installed local voice pack."
+    LOCAL_DEVICE_VOICE(
+        id = "LOCAL_DEVICE_VOICE",
+        displayName = "Local Device Voice (Android TTS)",
+        summary = "100% on-device Android System TTS using the highest-quality installed local voice pack for offline speech."
     );
 
     companion object {
         fun fromId(id: String?): TtsProviderType {
-            return entries.firstOrNull { it.id.equals(id, ignoreCase = true) }
-                ?: AUTO_NEURAL_WITH_FALLBACK
+            return when (id?.trim()?.uppercase(Locale.ROOT)) {
+                "PREMIUM_NEURAL_VOICE", "CLOUD_CHIRP3_HD" -> PREMIUM_NEURAL_VOICE
+                "LOCAL_DEVICE_VOICE", "ANDROID_SYSTEM_TTS", "AUTO_NEURAL_WITH_FALLBACK" -> LOCAL_DEVICE_VOICE
+                else -> LOCAL_DEVICE_VOICE
+            }
         }
     }
 }
@@ -30,7 +28,8 @@ enum class TtsProviderType(val id: String, val displayName: String, val summary:
 enum class VoiceGender(val id: String, val displayName: String) {
     FEMALE("FEMALE", "Female"),
     MALE("MALE", "Male"),
-    NEUTRAL("NEUTRAL", "Neutral");
+    NEUTRAL("NEUTRAL", "Neutral"),
+    UNKNOWN("UNKNOWN", "Unspecified");
 
     companion object {
         fun fromId(id: String?): VoiceGender {
@@ -71,7 +70,7 @@ data class VoiceCapabilities(
             supportsPitch = true,
             supportsSsml = false,
             supportsStreaming = false,
-            capabilityNote = "Android local TTS supports speaking speed and gentle tone adjustment."
+            capabilityNote = "Local Android TTS supports speaking speed and gentle tone adjustment."
         )
     }
 }
@@ -100,12 +99,27 @@ data class InstalledTtsEngineInfo(
 enum class CloudTtsProxyState(val label: String) {
     NOT_CONFIGURED("Backend proxy not configured"),
     READY("Connected to HTTPS Chirp 3 HD proxy"),
-    OFFLINE("Offline — using local Android fallback"),
-    ERROR("Proxy unreachable — using local Android fallback")
+    OFFLINE("Offline — proxy unreachable"),
+    ERROR("Proxy error — check URL/token")
 }
 
+/**
+ * Real synthesis and playback latency telemetry captured per spoken turn.
+ */
+data class VoiceLatencyMetrics(
+    val timeToFirstAudioMs: Long? = null,
+    val totalSynthesisLatencyMs: Long? = null,
+    val actualProviderUsed: String = "",
+    val actualVoiceUsed: String = "",
+    val sampleRateHertz: Int? = null,
+    val chunkCount: Int = 0,
+    val playbackSucceeded: Boolean = false,
+    val interrupted: Boolean = false,
+    val errorMessage: String? = null
+)
+
 data class VoiceRuntimeStatus(
-    val activeProvider: TtsProviderType = TtsProviderType.ANDROID_SYSTEM_TTS,
+    val activeProvider: TtsProviderType = TtsProviderType.LOCAL_DEVICE_VOICE,
     val activeVoiceId: String = "",
     val activeVoiceName: String = "Initializing voice engine...",
     val activeVoiceGender: VoiceGender = VoiceGender.FEMALE,
@@ -117,8 +131,10 @@ data class VoiceRuntimeStatus(
     val isSpeaking: Boolean = false,
     val isPreviewing: Boolean = false,
     val fallbackNotice: String? = null,
+    val offerLocalFallbackSwitch: Boolean = false,
     val missingLanguagePacks: Set<String> = emptySet(),
-    val lastError: String? = null
+    val lastError: String? = null,
+    val lastMetrics: VoiceLatencyMetrics? = null
 )
 
 object VoiceSampleTexts {
@@ -191,7 +207,6 @@ object VoiceLanguageDetector {
         if (devanagariCount >= 2 && devanagariCount >= bengaliCount) return "hi-IN"
         if (bengaliCount >= 2 && bengaliCount > devanagariCount) return "bn-IN"
 
-        // Check romanized Hinglish / Banglish when Latin script is dominant
         if (latinCount >= 4) {
             val tokens = text.lowercase(Locale.ROOT)
                 .split(Regex("[^a-z]+"))
@@ -202,7 +217,6 @@ object VoiceLanguageDetector {
             if (bnHits >= 2 && bnHits > hiHits) return "bn-IN"
         }
 
-        // Default English text to user's preferred English locale (en-IN or en-US)
         return if (cleanPreferred.startsWith("en", ignoreCase = true)) cleanPreferred else "en-IN"
     }
 
@@ -233,8 +247,9 @@ object VoiceLanguageDetector {
 }
 
 /**
- * Conversational speech preprocessor that removes markdown noise, expands numbers/currency/acronyms
- * naturally, and splits long replies into low-latency sentence chunks without clipping or duplication.
+ * Conversational speech preprocessor tuned for English, Hindi, Bengali, Hinglish,
+ * Indian railway terms, currency, dates, times, URLs, and technical acronyms while preserving
+ * natural conversational punctuation pauses.
  */
 object NaturalSpeechPreprocessor {
 
@@ -243,13 +258,23 @@ object NaturalSpeechPreprocessor {
     private val codeBlockRegex = Regex("```[\\s\\S]*?```")
     private val urlRegex = Regex("https?://\\S+")
     private val rupeeRegex = Regex("₹\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)")
+    private val rsRegex = Regex("\\bRs\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", RegexOption.IGNORE_CASE)
     private val dollarRegex = Regex("\\$\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)")
     private val percentRegex = Regex("([0-9]+(?:\\.[0-9]+)?)%")
+    private val dateSlashRegex = Regex("\\b(0?[1-9]|[12][0-9]|3[01])/(0?[1-9]|1[0-2])/((?:19|20)\\d{2})\\b")
+    private val time24Regex = Regex("\\b([01]?\\d|2[0-3]):([0-5]\\d)\\b(?!\\s*[AaPp][Mm])")
     private val whitespaceRegex = Regex("\\s+")
+
+    private val monthNamesEn = listOf(
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    )
 
     fun cleanForNaturalSpeech(rawText: String, languageTag: String = "en-IN"): String {
         if (rawText.isBlank()) return ""
         val isEnglish = languageTag.startsWith("en", ignoreCase = true)
+        val isHindi = languageTag.startsWith("hi", ignoreCase = true)
+        val isBengali = languageTag.startsWith("bn", ignoreCase = true)
 
         var text = rawText
             .replace(codeBlockRegex, if (isEnglish) " code snippet omitted. " else " ")
@@ -264,9 +289,19 @@ object NaturalSpeechPreprocessor {
 
         text = rupeeRegex.replace(text) { m ->
             val amt = m.groupValues[1].replace(",", "")
-            if (languageTag.startsWith("hi", true)) "$amt रुपये"
-            else if (languageTag.startsWith("bn", true)) "$amt টাকা"
-            else "$amt rupees"
+            when {
+                isHindi -> "$amt रुपये"
+                isBengali -> "$amt টাকা"
+                else -> "$amt rupees"
+            }
+        }
+        text = rsRegex.replace(text) { m ->
+            val amt = m.groupValues[1].replace(",", "")
+            when {
+                isHindi -> "$amt रुपये"
+                isBengali -> "$amt টাকা"
+                else -> "$amt rupees"
+            }
         }
         text = dollarRegex.replace(text) { m ->
             val amt = m.groupValues[1].replace(",", "")
@@ -274,10 +309,49 @@ object NaturalSpeechPreprocessor {
         }
         text = percentRegex.replace(text) { m ->
             val pct = m.groupValues[1]
-            if (languageTag.startsWith("hi", true)) "$pct प्रतिशत"
-            else if (languageTag.startsWith("bn", true)) "$pct শতাংশ"
-            else "$pct percent"
+            when {
+                isHindi -> "$pct प्रतिशत"
+                isBengali -> "$pct শতাংশ"
+                else -> "$pct percent"
+            }
         }
+
+        // Format DD/MM/YYYY dates naturally
+        text = dateSlashRegex.replace(text) { m ->
+            val day = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+            val monthIdx = (m.groupValues[2].toIntOrNull() ?: return@replace m.value) - 1
+            val year = m.groupValues[3]
+            if (monthIdx in monthNamesEn.indices) "$day ${monthNamesEn[monthIdx]} $year" else m.value
+        }
+
+        // Format 24-hour times like 14:30 -> "2 30 PM" in English
+        if (isEnglish) {
+            text = time24Regex.replace(text) { m ->
+                val hour24 = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+                val minute = m.groupValues[2]
+                val period = if (hour24 >= 12) "PM" else "AM"
+                val hour12 = when {
+                    hour24 == 0 -> 12
+                    hour24 > 12 -> hour24 - 12
+                    else -> hour24
+                }
+                if (minute == "00") "$hour12 $period" else "$hour12 $minute $period"
+            }
+        }
+
+        // Indian railway terminology (useful across EN, HI, Hinglish, and BN prompts)
+        text = text
+            .replace(Regex("\\bPNR\\b"), "P N R")
+            .replace(Regex("\\bIRCTC\\b"), "I R C T C")
+            .replace(Regex("\\bPF\\s*#?\\s*(\\d+)\\b", RegexOption.IGNORE_CASE), "Platform $1")
+            .replace(Regex("\\bJN\\.?\\b"), "Junction")
+            .replace(Regex("\\bEXP\\.?\\b"), "Express")
+            .replace(Regex("\\b1A\\b"), "First A C")
+            .replace(Regex("\\b2A\\b"), "Second A C")
+            .replace(Regex("\\b3A\\b"), "Third A C")
+            .replace(Regex("\\bSL\\b"), "Sleeper")
+            .replace(Regex("\\bWL\\s*(\\d+)\\b"), "Waiting List $1")
+            .replace(Regex("\\bRAC\\s*(\\d+)\\b"), "R A C $1")
 
         if (isEnglish) {
             text = text
@@ -301,7 +375,7 @@ object NaturalSpeechPreprocessor {
     }
 
     /**
-     * Splits long responses into natural conversational chunks (~160-240 chars) at sentence boundaries
+     * Splits long responses into natural conversational chunks (~160-220 chars) at sentence boundaries
      * (supporting English `. ! ?` and Devanagari/Bengali `।`) so streaming playback starts quickly
      * and never cuts off the final sentence or duplicates text.
      */
@@ -333,7 +407,6 @@ object NaturalSpeechPreprocessor {
         for (sentence in sentences) {
             if (sentence.length > maxChunkChars) {
                 flushCurrent()
-                // Break overly long single sentence on commas or spaces
                 val clauses = sentence.split(Regex("(?<=,)\\s+"))
                 val clauseBuf = StringBuilder()
                 for (clause in clauses) {
@@ -342,7 +415,6 @@ object NaturalSpeechPreprocessor {
                         clauseBuf.setLength(0)
                     }
                     if (clause.length > maxChunkChars) {
-                        // Hard wrap on words
                         var start = 0
                         while (start < clause.length) {
                             val end = (start + maxChunkChars).coerceAtMost(clause.length)

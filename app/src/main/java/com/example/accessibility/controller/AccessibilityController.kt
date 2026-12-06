@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.accessibility.service.HumeraAccessibilityService
+import com.example.domain.models.ScreenContext
 import kotlinx.coroutines.delay
 
 interface AccessibilityActionBackend {
@@ -20,6 +21,7 @@ interface AccessibilityActionBackend {
     fun tapAt(x: Float, y: Float): Pair<Boolean, String>
     fun performGlobal(globalAction: Int, label: String): Pair<Boolean, String>
     fun inspectCurrentScreen(): String
+    fun extractScreenContext(): ScreenContext? = null
 }
 
 class LiveAccessibilityBackend(private val context: Context) : AccessibilityActionBackend {
@@ -143,6 +145,14 @@ class LiveAccessibilityBackend(private val context: Context) : AccessibilityActi
         val service = requireService() ?: return ""
         return service.buildSafeHierarchySummary()
     }
+
+    override fun extractScreenContext(): ScreenContext? {
+        val service = requireService()
+        if (service != null) {
+            return service.extractScreenContext()
+        }
+        return HumeraAccessibilityService.latestScreenContext.value?.takeUnless { it.isStale() }
+    }
 }
 
 class AccessibilityController(
@@ -199,6 +209,16 @@ class AccessibilityController(
         backend.performGlobal(AccessibilityService.GLOBAL_ACTION_POWER_DIALOG, "Open power dialog")
 
     fun inspectCurrentScreen(): String = backend.inspectCurrentScreen()
+
+    fun extractScreenContext(): ScreenContext? = backend.extractScreenContext()
+
+    fun getFreshOrCachedScreenContext(): ScreenContext? {
+        val cached = HumeraAccessibilityService.latestScreenContext.value
+        if (cached != null && !cached.isStale() && !cached.isEmpty) {
+            return cached
+        }
+        return backend.extractScreenContext()
+    }
 
     private suspend fun retryForDynamicTree(attemptBlock: () -> Pair<Boolean, String>): Pair<Boolean, String> {
         if (!backend.isConnected()) {

@@ -119,6 +119,8 @@ class FloatingCoreView(context: Context) : View(context) {
             return
         }
         val stateSpeedFactor = when (assistantState) {
+            AssistantState.WAKE_DETECTED -> 2.1f
+            AssistantState.SCREEN_VISION -> 1.65f
             AssistantState.LISTENING, AssistantState.SPEAKING -> 1.55f
             AssistantState.THINKING, AssistantState.EXECUTING -> 1.8f
             AssistantState.ERROR -> 1.35f
@@ -153,9 +155,11 @@ class FloatingCoreView(context: Context) : View(context) {
 
         val (primaryColor, accentColor, goldAlpha) = when (assistantState) {
             AssistantState.IDLE -> Triple(Color.parseColor("#00E5FF"), Color.parseColor("#2979FF"), 215)
+            AssistantState.WAKE_DETECTED -> Triple(Color.parseColor("#FFD166"), Color.parseColor("#00F5B8"), 255)
             AssistantState.CONNECTING -> Triple(Color.parseColor("#FFD166"), Color.parseColor("#00E5FF"), 255)
             AssistantState.LISTENING -> Triple(Color.parseColor("#00F5B8"), Color.parseColor("#00E5FF"), 235)
             AssistantState.THINKING -> Triple(Color.parseColor("#9D4EDD"), Color.parseColor("#00E5FF"), 225)
+            AssistantState.SCREEN_VISION -> Triple(Color.parseColor("#00E5FF"), Color.parseColor("#FFD166"), 255)
             AssistantState.EXECUTING -> Triple(Color.parseColor("#2979FF"), Color.parseColor("#00F5B8"), 230)
             AssistantState.SPEAKING -> Triple(Color.parseColor("#00E5FF"), Color.parseColor("#9D4EDD"), 240)
             AssistantState.ERROR -> Triple(Color.parseColor("#FF3B6B"), Color.parseColor("#FFB703"), 180)

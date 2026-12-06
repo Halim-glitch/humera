@@ -26,6 +26,9 @@ import com.example.core.database.HumeraDatabase
 import com.example.core.database.LocalDataPortabilityManager
 import com.example.core.database.MemoryItemEntity
 import com.example.core.database.SensitiveDataGuard
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.DiagnosticLogEntry
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
 import com.example.core.permissions.PermissionStatusTracker
 import com.example.data.local.HumeraPreferencesRepository
 import com.example.device.DeviceControlManager
@@ -35,10 +38,14 @@ import com.example.domain.models.AssistantState
 import com.example.domain.models.DeviceTelemetry
 import com.example.domain.models.HumeraSettings
 import com.example.domain.models.InstalledAppInfo
+import com.example.domain.models.MicOwner
 import com.example.domain.models.PermissionStatusItem
 import com.example.domain.models.PermissionSummary
 import com.example.domain.models.ScreenAnalysisResult
+import com.example.domain.models.ScreenContext
+import com.example.domain.models.ScreenVisionStatus
 import com.example.domain.models.TaskExecutionState
+import com.example.domain.models.VoiceLifecycleState
 import com.example.screen.capture.ScreenCaptureService
 import com.example.screen.capture.ScreenCaptureSessionHolder
 import com.example.service.HumeraForegroundService
@@ -50,6 +57,7 @@ import com.example.voice.audio.WakeWordEngine
 import com.example.voice.tts.CloudChirpTtsClient
 import com.example.voice.tts.HumeraSpeechOutputController
 import com.example.voice.tts.InstalledTtsEngineInfo
+import com.example.voice.tts.TtsProviderType
 import com.example.voice.tts.VoiceLanguageDetector
 import com.example.voice.tts.VoiceProfile
 import com.example.voice.tts.VoiceRuntimeStatus
@@ -161,6 +169,9 @@ class HumeraAssistantRuntime(
     private val _exportedDataJson = MutableStateFlow<String?>(null)
     val exportedDataJson: StateFlow<String?> = _exportedDataJson.asStateFlow()
 
+    private val _exportedDiagnosticsJson = MutableStateFlow<String?>(null)
+    val exportedDiagnosticsJson: StateFlow<String?> = _exportedDiagnosticsJson.asStateFlow()
+
     private val _liveFailoverStatus = MutableStateFlow<FailoverStatusUpdate?>(null)
     val liveFailoverStatus: StateFlow<FailoverStatusUpdate?> = _liveFailoverStatus.asStateFlow()
 
@@ -216,7 +227,9 @@ class HumeraAssistantRuntime(
 
     val activeNotifications: StateFlow<List<ActiveNotificationItem>> = HumeraNotificationListenerService.notifications
     val isAccessibilityConnected: StateFlow<Boolean> = HumeraAccessibilityService.isServiceConnected
+    val latestScreenContext: StateFlow<ScreenContext?> = HumeraAccessibilityService.latestScreenContext
     val isScreenProjectionActive: StateFlow<Boolean> = ScreenCaptureSessionHolder.isProjectionActive
+    val screenVisionStatus: StateFlow<ScreenVisionStatus> = ScreenCaptureSessionHolder.screenVisionStatus
     val isForegroundServiceRunning: StateFlow<Boolean> = HumeraServiceBus.isForegroundRunning
     val isServicePaused: StateFlow<Boolean> = HumeraServiceBus.isPaused
     val isWakeStandbyActive: StateFlow<Boolean> = HumeraServiceBus.isWakeStandbyActive
@@ -227,8 +240,12 @@ class HumeraAssistantRuntime(
     val lastWakeEventAtMs: StateFlow<Long?> = HumeraServiceBus.lastWakeEventAtMs
     val lastWakeConfidence: StateFlow<Float> = HumeraServiceBus.lastWakeConfidence
     val lastBackgroundError: StateFlow<String?> = HumeraServiceBus.lastBackgroundError
+    val voiceLifecycleState: StateFlow<VoiceLifecycleState> = HumeraServiceBus.voiceLifecycleState
+    val micOwner: StateFlow<MicOwner> = HumeraServiceBus.micOwner
+    val activeAudioRoute: StateFlow<String> = offlineWakeDetector.activeAudioRoute
     val enrolledWakeTemplateCount: StateFlow<Int> = offlineWakeDetector.enrolledTemplateCount
     val wakeNoiseFloorRms: StateFlow<Float> = offlineWakeDetector.noiseFloorRms
+    val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = HumeraDiagnosticsLogger.entries
 
     val taskOrchestrator = TaskOrchestrator(
         deviceControl = deviceControl,
@@ -278,12 +295,13 @@ class HumeraAssistantRuntime(
             }
         }
 
-        // Manage SPEAKING -> IDLE transitions, Continuous Mode, and Wake-Word re-arming cleanly
+        // Manage SPEAKING -> RESUME_WAKE_STANDBY -> IDLE transitions cleanly
         runtimeScope.launch {
             speechOutput.isSpeaking.collect { speaking ->
                 if (speaking) {
                     lastWasSpeaking = true
                     setAssistantState(AssistantState.SPEAKING)
+                    setVoiceLifecycle(VoiceLifecycleState.SPEAKING)
                 } else {
                     if (_assistantState.value == AssistantState.SPEAKING) {
                         setAssistantState(AssistantState.IDLE)
@@ -309,7 +327,11 @@ class HumeraAssistantRuntime(
                     } else if (wasBg || settings.value.voiceActivationEnabled) {
                         lastSessionWasBackground = false
                         backgroundCaptureInFlight.set(false)
+                        setMicOwner(MicOwner.NONE)
+                        setVoiceLifecycle(VoiceLifecycleState.RESUME_WAKE_STANDBY)
                         rearmOfflineWakeStandbyIfEligible()
+                    } else {
+                        setVoiceLifecycle(VoiceLifecycleState.IDLE)
                     }
                 }
             }
@@ -322,12 +344,24 @@ class HumeraAssistantRuntime(
     }
 
     fun isCapturingCommandNow(): Boolean {
-        return backgroundCaptureInFlight.get() || isListening.value || isSpeaking.value
+        return backgroundCaptureInFlight.get() ||
+            isListening.value ||
+            isSpeaking.value ||
+            HumeraServiceBus.micOwner.value == MicOwner.SPEECH_RECOGNIZER ||
+            HumeraServiceBus.micOwner.value == MicOwner.ENROLLMENT
     }
 
     private fun setAssistantState(state: AssistantState) {
         _assistantState.value = state
         HumeraServiceBus.publishState(state)
+    }
+
+    private fun setVoiceLifecycle(state: VoiceLifecycleState) {
+        HumeraServiceBus.publishVoiceLifecycle(state)
+    }
+
+    private fun setMicOwner(owner: MicOwner) {
+        HumeraServiceBus.publishMicOwner(owner)
     }
 
     fun refreshPermissionsAndTelemetry() {
@@ -368,8 +402,9 @@ class HumeraAssistantRuntime(
 
     /**
      * Called directly by [HumeraForegroundService] when [OfflineWakeWordDetector] detects the wake phrase.
-     * Executes entirely in the background WITHOUT opening MainActivity:
-     *   Wake detected -> Release AudioRecord -> Capture command -> AI/Offline action -> Speak reply -> Re-arm wake!
+     * Follows the strict 8-stage voice lifecycle entirely in the background WITHOUT opening MainActivity:
+     *   WAKE_STANDBY -> WAKE_DETECTED -> stopAndAwaitRelease(AudioRecord) -> COMMAND_CAPTURE
+     *   -> PROCESSING -> EXECUTING -> SPEAKING -> RESUME_WAKE_STANDBY
      */
     fun handleBackgroundWakeTriggered(confidence: Float) {
         runtimeScope.launch {
@@ -378,10 +413,23 @@ class HumeraAssistantRuntime(
                 return@launch
             }
             lastSessionWasBackground = true
-            // 1. Release offline AudioRecord cleanly before starting SpeechRecognizer (single mic owner!)
-            offlineWakeDetector.stop()
-            HumeraServiceBus.publishWakeStatus(false, "Wake detected (${(confidence * 100).toInt()}%) — capturing command...")
-            delay(120L)
+            setVoiceLifecycle(VoiceLifecycleState.WAKE_DETECTED)
+            setAssistantState(AssistantState.WAKE_DETECTED)
+            HumeraServiceBus.publishWakeStatus(false, "Wake detected (${(confidence * 100).toInt()}%) — releasing mic...")
+            HumeraDiagnosticsLogger.log(
+                type = DiagnosticEventType.WAKE_DETECTED,
+                message = "Background wake trigger accepted",
+                metadata = mapOf("confidence" to String.format(java.util.Locale.US, "%.2f", confidence))
+            )
+
+            // 1. Confirmed AudioRecord stop + release BEFORE opening SpeechRecognizer (single mic owner!)
+            val released = offlineWakeDetector.stopAndAwaitRelease(timeoutMs = 1200L)
+            setMicOwner(MicOwner.NONE)
+            HumeraDiagnosticsLogger.log(
+                type = DiagnosticEventType.MIC_RELEASED,
+                message = "Offline wake AudioRecord release confirmed=$released"
+            )
+            delay(160L)
             startCommandCaptureInternal(fromBackground = true, sourceLabel = "Wake word")
         }
     }
@@ -400,12 +448,14 @@ class HumeraAssistantRuntime(
                 return@launch
             }
             if (!backgroundCaptureInFlight.compareAndSet(false, true)) {
-                // Barge-in stop if already capturing
                 interruptAllActivity("Stopped.")
                 return@launch
             }
             lastSessionWasBackground = true
-            offlineWakeDetector.stop()
+            setVoiceLifecycle(VoiceLifecycleState.WAKE_DETECTED)
+            setAssistantState(AssistantState.WAKE_DETECTED)
+            offlineWakeDetector.stopAndAwaitRelease(timeoutMs = 1200L)
+            setMicOwner(MicOwner.NONE)
             delay(100L)
             startCommandCaptureInternal(fromBackground = true, sourceLabel = source)
         }
@@ -421,6 +471,8 @@ class HumeraAssistantRuntime(
         }
 
         _errorBanner.value = null
+        setMicOwner(MicOwner.SPEECH_RECOGNIZER)
+        setVoiceLifecycle(VoiceLifecycleState.COMMAND_CAPTURE)
         setAssistantState(AssistantState.LISTENING)
         _statusBanner.value = if (fromBackground) {
             "$sourceLabel activated — listening..."
@@ -435,17 +487,23 @@ class HumeraAssistantRuntime(
                 handlePartialControlCommand(partial)
             },
             onFinalResult = { transcript ->
+                setMicOwner(MicOwner.NONE)
+                setVoiceLifecycle(VoiceLifecycleState.PROCESSING)
                 handleVoiceTranscript(transcript, fromBackground = fromBackground)
             },
             onError = { err ->
+                setMicOwner(MicOwner.NONE)
                 _statusBanner.value = err
-                if (_assistantState.value == AssistantState.LISTENING) {
+                if (_assistantState.value == AssistantState.LISTENING || _assistantState.value == AssistantState.WAKE_DETECTED) {
                     setAssistantState(AssistantState.IDLE)
                 }
                 backgroundCaptureInFlight.set(false)
-                if (fromBackground) {
+                if (fromBackground || settings.value.voiceActivationEnabled) {
                     lastSessionWasBackground = false
+                    setVoiceLifecycle(VoiceLifecycleState.RESUME_WAKE_STANDBY)
                     rearmOfflineWakeStandbyIfEligible()
+                } else {
+                    setVoiceLifecycle(VoiceLifecycleState.IDLE)
                 }
             }
         )
@@ -467,7 +525,10 @@ class HumeraAssistantRuntime(
                 appContext.startService(intent)
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to send wake re-arm intent", e)
+                setVoiceLifecycle(VoiceLifecycleState.IDLE)
             }
+        } else {
+            setVoiceLifecycle(VoiceLifecycleState.IDLE)
         }
     }
 
@@ -606,6 +667,17 @@ class HumeraAssistantRuntime(
         }
     }
 
+    fun switchToLocalDeviceVoice() {
+        updateSettings {
+            it.copy(
+                ttsProvider = TtsProviderType.LOCAL_DEVICE_VOICE.id,
+                selectedVoiceId = ""
+            )
+        }
+        _voiceStudioBanner.value = "Switched explicitly to Local Device Voice (Android TTS)."
+        speechOutput.refreshLocalCatalog()
+    }
+
     // ==================== MULTI-KEY VAULT MANAGEMENT ====================
 
     fun addApiKey(provider: AiProviderType, label: String, rawKey: String, customBaseUrl: String = "") {
@@ -736,10 +808,12 @@ class HumeraAssistantRuntime(
             _wakeEnrollmentBanner.value = "Speak \"$phrase\" clearly now (recording 1.6s offline sample)..."
             speechOutput.interruptImmediately()
             speechEngine.stopListening()
-            offlineWakeDetector.stop()
+            offlineWakeDetector.stopAndAwaitRelease(timeoutMs = 1200L)
+            setMicOwner(MicOwner.ENROLLMENT)
             val (ok, message) = withContext(Dispatchers.IO) {
                 offlineWakeDetector.enrollWakeSample(phrase)
             }
+            setMicOwner(MicOwner.NONE)
             _isEnrollingWakeWord.value = false
             _wakeEnrollmentBanner.value = message
             if (ok && settings.value.voiceActivationEnabled) {
@@ -761,10 +835,12 @@ class HumeraAssistantRuntime(
             _wakeEnrollmentBanner.value = "Testing... say \"$phrase\" now (1.6s)..."
             speechOutput.interruptImmediately()
             speechEngine.stopListening()
-            offlineWakeDetector.stop()
+            offlineWakeDetector.stopAndAwaitRelease(timeoutMs = 1200L)
+            setMicOwner(MicOwner.ENROLLMENT)
             val result = withContext(Dispatchers.IO) {
                 offlineWakeDetector.testWakePhraseOnce(phrase, sensitivity)
             }
+            setMicOwner(MicOwner.NONE)
             _isTestingWakeWord.value = false
             _wakeEnrollmentBanner.value = result.message
             rearmOfflineWakeStandbyIfEligible()
@@ -786,6 +862,7 @@ class HumeraAssistantRuntime(
         backgroundCaptureInFlight.set(false)
         speechOutput.interruptImmediately()
         speechEngine.stopListening()
+        setMicOwner(MicOwner.NONE)
         activeAiJob?.cancel()
         activeAiJob = null
         taskOrchestrator.cancelExecution()
@@ -793,6 +870,7 @@ class HumeraAssistantRuntime(
         _liveFailoverStatus.value = null
         _statusBanner.value = reason
         setAssistantState(AssistantState.IDLE)
+        setVoiceLifecycle(VoiceLifecycleState.IDLE)
         rearmOfflineWakeStandbyIfEligible()
     }
 
@@ -812,17 +890,21 @@ class HumeraAssistantRuntime(
             suppressNextContinuousRearm = true
             backgroundCaptureInFlight.set(false)
             speechEngine.stopListening()
+            setMicOwner(MicOwner.NONE)
             setAssistantState(AssistantState.IDLE)
+            setVoiceLifecycle(VoiceLifecycleState.IDLE)
             _statusBanner.value = "Listening stopped."
             rearmOfflineWakeStandbyIfEligible()
             return
         }
 
-        lastSessionWasBackground = false
-        backgroundCaptureInFlight.set(true)
-        // Release offline wake AudioRecord cleanly so SpeechRecognizer gets exclusive mic access
-        offlineWakeDetector.stop()
-        startCommandCaptureInternal(fromBackground = false, sourceLabel = "Core")
+        runtimeScope.launch {
+            lastSessionWasBackground = false
+            backgroundCaptureInFlight.set(true)
+            offlineWakeDetector.stopAndAwaitRelease(timeoutMs = 1200L)
+            setMicOwner(MicOwner.NONE)
+            startCommandCaptureInternal(fromBackground = false, sourceLabel = "Core")
+        }
     }
 
     private fun handlePartialControlCommand(partial: String) {
@@ -944,8 +1026,18 @@ class HumeraAssistantRuntime(
 
             try {
                 val likelyAction = forceAutomationPlanner || looksLikeDeviceOrMultiAction(input)
-                if (likelyAction) {
+                val wantsVisualScreenshot = looksLikeVisualScreenshotRequest(input)
+                val wantsScreenReading = looksLikeScreenReadingQuery(input)
+
+                // System A (Accessibility-first): Answer screen-reading queries using structured Accessibility ScreenContext
+                // BEFORE taking unnecessary MediaProjection screenshots!
+                val accessibilityContext = if (wantsScreenReading && !wantsVisualScreenshot) {
+                    accessibilityController.getFreshOrCachedScreenContext()?.takeUnless { it.isEmpty }
+                } else null
+
+                if (likelyAction && accessibilityContext == null) {
                     setAssistantState(AssistantState.THINKING)
+                    setVoiceLifecycle(VoiceLifecycleState.PROCESSING)
                     _statusBanner.value = "Planning safe actions..."
                     val parsed = aiEngine.planCommand(
                         userPrompt = input,
@@ -990,6 +1082,7 @@ class HumeraAssistantRuntime(
                             )
                         )
                         setAssistantState(AssistantState.EXECUTING)
+                        setVoiceLifecycle(VoiceLifecycleState.EXECUTING)
                         _statusBanner.value = "${parsed.taskPlan.actions.size} step(s) executing..."
                         if (speakReply) speakIfAllowed(replyText, parsed.detectedLanguage)
 
@@ -1026,12 +1119,20 @@ class HumeraAssistantRuntime(
                     }
                 }
 
-                // Pure streaming conversation with multi-turn context + Room memory + multi-model failover
+                // Pure streaming conversation (with System A Accessibility ScreenContext injected ONLY for screen queries —
+                // ordinary chats NEVER capture or send screenshots)
                 val history = conversationDao.getRecentMessages(16).reversed()
                 val memoryItems = memoryDao.getAllMemories()
-                setAssistantState(AssistantState.THINKING)
+                val effectivePrompt = if (accessibilityContext != null) {
+                    setAssistantState(AssistantState.SCREEN_VISION)
+                    "User question about current Android screen: $input\n\nStructured Accessibility ScreenContext (System A, privacy-filtered):\n${accessibilityContext.toPromptSummary()}"
+                } else {
+                    setAssistantState(AssistantState.THINKING)
+                    input
+                }
+                setVoiceLifecycle(VoiceLifecycleState.PROCESSING)
                 val completion = aiEngine.streamConversation(
-                    userMessage = input,
+                    userMessage = effectivePrompt,
                     historyEntities = history,
                     settings = currentSettings,
                     memories = memoryItems,
@@ -1136,7 +1237,13 @@ class HumeraAssistantRuntime(
     private fun finalizeNonSpokenTurn() {
         backgroundCaptureInFlight.set(false)
         lastSessionWasBackground = false
-        rearmOfflineWakeStandbyIfEligible()
+        setMicOwner(MicOwner.NONE)
+        if (settings.value.voiceActivationEnabled && HumeraServiceBus.isForegroundRunning.value) {
+            setVoiceLifecycle(VoiceLifecycleState.RESUME_WAKE_STANDBY)
+            rearmOfflineWakeStandbyIfEligible()
+        } else {
+            setVoiceLifecycle(VoiceLifecycleState.IDLE)
+        }
     }
 
     private suspend fun handleOfflineOrLocalCommand(
@@ -1181,6 +1288,25 @@ class HumeraAssistantRuntime(
         return actionKeywords.any { lower.contains(it) }
     }
 
+    private fun looksLikeScreenReadingQuery(input: String): Boolean {
+        val lower = input.lowercase()
+        val screenReadPhrases = listOf(
+            "what is on my screen", "what's on my screen", "read this screen", "read my screen",
+            "summarize this screen", "summarize the screen", "explain this screen", "is screen par",
+            "screen par kya", "screen padho", "screen pe kya", "स्क्रीन पर क्या", "স্ক্রিনে কী"
+        )
+        return screenReadPhrases.any { lower.contains(it) }
+    }
+
+    private fun looksLikeVisualScreenshotRequest(input: String): Boolean {
+        val lower = input.lowercase()
+        val visualHints = listOf(
+            "screenshot", "look at this image", "photo on screen", "chart on screen",
+            "graph on screen", "image on screen", "inspect screen visually", "visual screen"
+        )
+        return visualHints.any { lower.contains(it) }
+    }
+
     private fun speakIfAllowed(text: String, langTag: String) {
         val s = settings.value
         val online = deviceControl.telemetry.value.isOnline
@@ -1218,7 +1344,18 @@ class HumeraAssistantRuntime(
 
     private suspend fun analyzeCurrentScreenSuspend(instruction: String): Pair<Boolean, String> {
         val service = ScreenCaptureSessionHolder.activeService
+        val accessibilityContext = accessibilityController.extractScreenContext()?.takeUnless { it.isEmpty }
         if (service == null || !ScreenCaptureSessionHolder.isProjectionActive.value) {
+            if (accessibilityContext != null) {
+                val summary = accessibilityContext.toPromptSummary()
+                _latestVisionResult.value = ScreenAnalysisResult(
+                    appName = accessibilityContext.applicationName.ifBlank { accessibilityContext.packageName },
+                    summary = "Accessibility Screen Context (System A): ${accessibilityContext.visibleText.take(6).joinToString(" • ")}",
+                    visibleElements = accessibilityContext.interactiveElements.take(8).map { it.displayLabel },
+                    suggestedAction = "Enable Screen Vision (MediaProjection) for visual/image analysis."
+                )
+                return true to summary
+            }
             val note = ScreenCaptureSessionHolder.lastTerminationReason.value
                 ?: "Screen capture permission is not active. Tap Screen Vision to grant Android MediaProjection consent first."
             _visionError.value = note
@@ -1226,12 +1363,12 @@ class HumeraAssistantRuntime(
         }
         _isVisionAnalyzing.value = true
         _visionError.value = null
-        setAssistantState(AssistantState.THINKING)
+        setAssistantState(AssistantState.SCREEN_VISION)
         var capturedBitmap: Bitmap? = null
         return try {
             capturedBitmap = service.captureSingleFrame()
             if (capturedBitmap == null) {
-                val msg = "Unable to capture screen frame. Please re-enable screen sharing."
+                val msg = "Unable to capture screen frame. Screen sharing may be paused or ended."
                 _visionError.value = msg
                 setAssistantState(AssistantState.ERROR)
                 return false to msg
@@ -1242,7 +1379,7 @@ class HumeraAssistantRuntime(
                 setAssistantState(AssistantState.IDLE)
                 return false to msg
             }
-            val hierarchy = accessibilityController.inspectCurrentScreen()
+            val hierarchy = accessibilityContext?.toPromptSummary() ?: accessibilityController.inspectCurrentScreen()
             val result = aiEngine.analyzeImage(
                 bitmap = capturedBitmap,
                 instruction = instruction,
@@ -1354,11 +1491,12 @@ class HumeraAssistantRuntime(
         }
     }
 
-    fun startScreenCaptureService(resultCode: Int, data: Intent) {
+    fun startScreenCaptureService(resultCode: Int, data: Intent, singleAppMode: Boolean = false) {
         val intent = Intent(appContext, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_START
             putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+            putExtra(ScreenCaptureService.EXTRA_SINGLE_APP_MODE, singleAppMode)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             appContext.startForegroundService(intent)
@@ -1366,8 +1504,37 @@ class HumeraAssistantRuntime(
             appContext.startService(intent)
         }
         updateSettings { it.copy(screenSharingEnabled = true) }
-        _statusBanner.value = "Screen Vision session active. Tap Inspect Screen anytime."
+        _statusBanner.value = "Persistent Screen Vision active. Tap Inspect Screen anytime."
         refreshPermissionsAndTelemetry()
+    }
+
+    fun pauseScreenCaptureService() {
+        if (!ScreenCaptureSessionHolder.isProjectionActive.value) return
+        val intent = Intent(appContext, ScreenCaptureService::class.java).apply {
+            action = ScreenCaptureService.ACTION_PAUSE
+        }
+        appContext.startService(intent)
+        _statusBanner.value = "Screen Vision paused."
+    }
+
+    fun resumeScreenCaptureService() {
+        if (!ScreenCaptureSessionHolder.isProjectionActive.value) return
+        val intent = Intent(appContext, ScreenCaptureService::class.java).apply {
+            action = ScreenCaptureService.ACTION_RESUME
+        }
+        appContext.startService(intent)
+        _statusBanner.value = "Screen Vision resumed."
+    }
+
+    fun setLiveScreenVisionEnabled(enabled: Boolean) {
+        updateSettings { it.copy(liveScreenVisionEnabled = enabled) }
+        if (ScreenCaptureSessionHolder.isProjectionActive.value) {
+            val intent = Intent(appContext, ScreenCaptureService::class.java).apply {
+                action = ScreenCaptureService.ACTION_SET_LIVE_MODE
+                putExtra(ScreenCaptureService.EXTRA_LIVE_ENABLED, enabled)
+            }
+            appContext.startService(intent)
+        }
     }
 
     fun stopScreenCaptureService() {
@@ -1375,8 +1542,8 @@ class HumeraAssistantRuntime(
             action = ScreenCaptureService.ACTION_STOP
         }
         appContext.startService(intent)
-        updateSettings { it.copy(screenSharingEnabled = false) }
-        _statusBanner.value = "Screen sharing paused."
+        updateSettings { it.copy(screenSharingEnabled = false, liveScreenVisionEnabled = false) }
+        _statusBanner.value = "Screen sharing stopped."
         refreshPermissionsAndTelemetry()
     }
 
@@ -1442,6 +1609,18 @@ class HumeraAssistantRuntime(
 
     fun dismissExportedJson() {
         _exportedDataJson.value = null
+    }
+
+    fun exportRedactedDiagnostics() {
+        _exportedDiagnosticsJson.value = HumeraDiagnosticsLogger.exportRedactedJson()
+    }
+
+    fun dismissExportedDiagnostics() {
+        _exportedDiagnosticsJson.value = null
+    }
+
+    fun clearDiagnosticLogs() {
+        HumeraDiagnosticsLogger.clear()
     }
 
     fun clearAllLocalData() {

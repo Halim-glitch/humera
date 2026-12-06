@@ -23,9 +23,13 @@ import androidx.core.content.ContextCompat
 import com.example.HumeraApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.core.diagnostics.DiagnosticEventType
+import com.example.core.diagnostics.HumeraDiagnosticsLogger
 import com.example.data.local.HumeraPreferencesRepository
 import com.example.domain.models.AssistantState
 import com.example.domain.models.HumeraSettings
+import com.example.domain.models.MicOwner
+import com.example.domain.models.VoiceLifecycleState
 import com.example.floating.overlay.FloatingBubbleController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +87,12 @@ object HumeraServiceBus {
     private val _executionProgress = MutableStateFlow(0f)
     val executionProgress: StateFlow<Float> = _executionProgress.asStateFlow()
 
+    private val _voiceLifecycleState = MutableStateFlow(VoiceLifecycleState.IDLE)
+    val voiceLifecycleState: StateFlow<VoiceLifecycleState> = _voiceLifecycleState.asStateFlow()
+
+    private val _micOwner = MutableStateFlow(MicOwner.NONE)
+    val micOwner: StateFlow<MicOwner> = _micOwner.asStateFlow()
+
     fun setRunning(running: Boolean) {
         _isForegroundRunning.value = running
         if (!running) {
@@ -91,6 +101,8 @@ object HumeraServiceBus {
             _isBubbleVisible.value = false
             _isMicrophoneActiveInBackground.value = false
             _foregroundServiceTypeLabel.value = "Not running"
+            _voiceLifecycleState.value = VoiceLifecycleState.IDLE
+            _micOwner.value = MicOwner.NONE
         }
     }
 
@@ -134,6 +146,21 @@ object HumeraServiceBus {
 
     fun publishExecutionProgress(progress: Float) {
         _executionProgress.value = progress.coerceIn(0f, 1f)
+    }
+
+    fun publishVoiceLifecycle(state: VoiceLifecycleState) {
+        if (_voiceLifecycleState.value != state) {
+            _voiceLifecycleState.value = state
+            HumeraDiagnosticsLogger.log(
+                DiagnosticEventType.VOICE_LIFECYCLE_TRANSITION,
+                "Voice lifecycle -> ${state.name}"
+            )
+        }
+    }
+
+    fun publishMicOwner(owner: MicOwner) {
+        _micOwner.value = owner
+        _isMicrophoneActiveInBackground.value = owner != MicOwner.NONE
     }
 }
 
@@ -446,8 +473,10 @@ class HumeraForegroundService : Service() {
             HumeraServiceBus.publishWakeStatus(false, msg)
             return
         }
-        // Do not fight with active foreground/background speech recognition or TTS playback
-        if (runtime.isCapturingCommandNow()) {
+        // Do not fight with active foreground/background speech recognition, speaking, or enrollment
+        if (runtime.isCapturingCommandNow() || HumeraServiceBus.micOwner.value == MicOwner.SPEECH_RECOGNIZER ||
+            HumeraServiceBus.micOwner.value == MicOwner.ENROLLMENT
+        ) {
             detector.stop()
             HumeraServiceBus.publishWakeStatus(false, "Command capture active (single mic session)")
             return
@@ -463,19 +492,28 @@ class HumeraForegroundService : Service() {
             return
         }
 
+        HumeraServiceBus.publishMicOwner(MicOwner.WAKE_DETECTOR)
+        HumeraServiceBus.publishVoiceLifecycle(VoiceLifecycleState.WAKE_STANDBY)
         detector.startDetection(
             phrase = settings.wakePhrase,
             sensitivity = settings.wakeSensitivity,
             onDetected = { confidence ->
                 HumeraServiceBus.publishWakeTriggered(confidence)
                 HumeraServiceBus.publishBackgroundError(null)
-                // Execute full wake -> listen -> AI -> action -> TTS -> re-arm WITHOUT opening MainActivity!
+                // Execute full wake -> confirmed mic release -> listen -> AI -> action -> TTS -> re-arm WITHOUT opening MainActivity!
                 runtime.handleBackgroundWakeTriggered(confidence)
             },
             onError = { err ->
+                if (HumeraServiceBus.micOwner.value == MicOwner.WAKE_DETECTOR) {
+                    HumeraServiceBus.publishMicOwner(MicOwner.NONE)
+                }
                 HumeraServiceBus.publishWakeStatus(false, err)
                 HumeraServiceBus.publishBackgroundError(err)
             }
+        )
+        HumeraDiagnosticsLogger.log(
+            DiagnosticEventType.WAKE_STANDBY_RESUMED,
+            "Wake standby armed for \"${settings.wakePhrase}\" (${templates.size} sample(s))"
         )
         HumeraServiceBus.publishWakeStatus(
             true,
@@ -576,9 +614,11 @@ class HumeraForegroundService : Service() {
                     "Ready in background • Tap to open"
                 }
             }
+            AssistantState.WAKE_DETECTED -> "Wake phrase detected — activating mic..."
             AssistantState.CONNECTING -> "Connecting to AI provider..."
             AssistantState.LISTENING -> "Listening to your voice command..."
             AssistantState.THINKING -> "Thinking and planning..."
+            AssistantState.SCREEN_VISION -> "Inspecting screen context..."
             AssistantState.EXECUTING -> "Executing verified action..."
             AssistantState.SPEAKING -> "Speaking reply..."
             AssistantState.ERROR -> "Attention needed — tap to inspect"
